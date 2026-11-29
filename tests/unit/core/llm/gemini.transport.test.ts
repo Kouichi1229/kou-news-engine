@@ -169,7 +169,7 @@ vi.mock('node:https', async (importOriginal) => {
 });
 
 const API_KEY = 'test-key-not-real';
-const URL_UNDER_TEST = `${GEMINI_ORIGIN}/v1beta/interactions`;
+const URL_UNDER_TEST = `${GEMINI_ORIGIN}/v1beta/models/gemini-2.5-flash:generateContent`;
 
 function newTransport(timeoutMs?: number) {
   return createGeminiTransport(
@@ -202,7 +202,7 @@ beforeEach(() => {
 });
 
 describe('Gemini transport — request construction', () => {
-  it('sends a single POST to the fixed interactions path with the key header', async () => {
+  it('sends a single POST to the generateContent path with the key header', async () => {
     enqueueResponse({ status: 200, body: [Buffer.from('{"ok":true}')] });
 
     const result = await send();
@@ -212,7 +212,7 @@ describe('Gemini transport — request construction', () => {
     const [request] = recorded;
     expect(request?.method).toBe('POST');
     expect(request?.hostname).toBe('generativelanguage.googleapis.com');
-    expect(request?.path).toBe('/v1beta/interactions');
+    expect(request?.path).toBe('/v1beta/models/gemini-2.5-flash:generateContent');
     expect(request?.headers?.['x-goog-api-key']).toBe(API_KEY);
     expect(request?.body).toBe('{"store":false}');
   });
@@ -221,7 +221,7 @@ describe('Gemini transport — request construction', () => {
     const transport = newTransport();
 
     await expect(
-      transport.send('https://evil.example.com/v1/interactions', {
+      transport.send('https://evil.example.com/v1beta/models/gemini-2.5-flash:generateContent', {
         body: '{}',
         headers: {},
         signal: new AbortController().signal,
@@ -370,7 +370,7 @@ describe('Gemini transport — redirects and failures', () => {
 
     const transport = newTransport();
     await transport
-      .send('https://evil.example.com/v1/interactions', {
+      .send('https://evil.example.com/v1beta/models/gemini-2.5-flash:generateContent', {
         body: '{}',
         headers: {},
         signal: new AbortController().signal,

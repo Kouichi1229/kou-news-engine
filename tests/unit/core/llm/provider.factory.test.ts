@@ -70,17 +70,15 @@ function resetAdapterObserver(): void {
 /**
  * A Gemini response the real adapter can parse.
  *
- * The adapter rejects anything that is not an object carrying a `steps` array with
- * at least one `model_output` step whose content yields non-whitespace text, so a
- * placeholder string would fail as `invalid_response` rather than exercising the
- * success path. Mirrors the shape used in `gemini.provider.test.ts`.
+ * The adapter rejects anything without a `candidates` array whose first entry
+ * yields non-whitespace text, so a placeholder string would fail as
+ * `invalid_response` rather than exercising the success path. Mirrors the shape
+ * used in `gemini.provider.test.ts`.
  */
 function completedInteraction(text: string): string {
   return JSON.stringify({
-    id: 'interaction-1',
-    status: 'completed',
-    steps: [{ type: 'model_output', content: [{ type: 'text', text }] }],
-    usage: { total_input_tokens: 7, total_output_tokens: 3, total_tokens: 10 },
+    candidates: [{ content: { role: 'model', parts: [{ text }] }, finishReason: 'STOP' }],
+    usageMetadata: { promptTokenCount: 7, candidatesTokenCount: 3, totalTokenCount: 10 },
   });
 }
 

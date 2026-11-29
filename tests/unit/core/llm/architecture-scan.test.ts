@@ -468,7 +468,10 @@ describe('P11 — two static import declarations of one target yield two edges',
       },
       (ws) => {
         // Assert on the public report, which is the post-`dedupeEdges` result.
-        const report = scanPartA(ws, { adapterEntry: 'src/a.ts', transportBoundary: 'src/never.ts' });
+        const report = scanPartA(ws, {
+          adapterEntry: 'src/a.ts',
+          transportBoundary: 'src/never.ts',
+        });
         const edges = report.edges.filter((e) => e.target === 'src/t.ts');
         expect(edges).toHaveLength(2);
         expect(edges.map((e) => e.edgeKind)).toEqual(['static-import', 'static-import']);
@@ -556,7 +559,9 @@ export function createRuntime(deps: RuntimeDependencies = {}): { getProvider: ()
         const report = scanPartB(ws, FIXTURE_OPTIONS);
         const toHelper = report.edges.filter((e) => e.target === 'src/core/llm/helper.ts');
         const declarations = toHelper.filter((e) => e.origin === 'src/runtime.ts');
-        const references = toHelper.filter((e) => e.origin.startsWith('src/runtime.ts#createTransport@'));
+        const references = toHelper.filter((e) =>
+          e.origin.startsWith('src/runtime.ts#createTransport@'),
+        );
         expect(declarations).toHaveLength(1);
         expect(references).toHaveLength(1);
       },
@@ -827,9 +832,7 @@ export function createRuntime(deps: RuntimeDependencies = {}): { getProvider: ()
         // The failure names the operand, not a missing declaration or a Stage 1
         // call-site problem, so the two N5 failure modes stay distinguishable.
         expect(
-          trace.failures.some(
-            (f) => f.includes('left operand') && f.includes('does not resolve'),
-          ),
+          trace.failures.some((f) => f.includes('left operand') && f.includes('does not resolve')),
         ).toBe(true);
       },
     );
@@ -999,7 +1002,10 @@ describe('N7 — node:https inside the adapter closure is a failure', () => {
         'src/a.ts': `import { request } from 'node:https';\nexport const a = request;\n`,
       },
       (ws) => {
-        const report = scanPartA(ws, { adapterEntry: 'src/a.ts', transportBoundary: 'src/never.ts' });
+        const report = scanPartA(ws, {
+          adapterEntry: 'src/a.ts',
+          transportBoundary: 'src/never.ts',
+        });
         expect(report.failures.some((f) => f.includes('node:https'))).toBe(true);
       },
     );
@@ -1013,7 +1019,10 @@ describe('N8 — an unlisted bare specifier on a non-type-only edge fails', () =
         'src/a.ts': `import { z } from 'zod';\nexport const a = z;\n`,
       },
       (ws) => {
-        const report = scanPartA(ws, { adapterEntry: 'src/a.ts', transportBoundary: 'src/never.ts' });
+        const report = scanPartA(ws, {
+          adapterEntry: 'src/a.ts',
+          transportBoundary: 'src/never.ts',
+        });
         const result = checkAllowlist(report, architectureAllowlist);
         expect(result.failures.some((f) => f.includes("unlisted bare specifier 'zod'"))).toBe(true);
       },
@@ -1321,7 +1330,10 @@ describe('N19 — two distinct syntactic edges to one target must not be merged'
         'src/u.ts': `export const x = 1;\nexport type T = number;\n`,
       },
       (ws) => {
-        const report = scanPartA(ws, { adapterEntry: 'src/b.ts', transportBoundary: 'src/never.ts' });
+        const report = scanPartA(ws, {
+          adapterEntry: 'src/b.ts',
+          transportBoundary: 'src/never.ts',
+        });
         const edges = report.edges.filter((e) => e.target === 'src/u.ts');
 
         // Post-dedupe cardinality: the two edges must survive as separate rows.
@@ -1429,9 +1441,7 @@ export function createRuntime(deps: RuntimeDependencies = {}): { getProvider: ()
         expect(callbackOrigin).toBeDefined();
         expect(callbackOrigin).not.toBe('src/runtime.ts');
 
-        const toHelper = report.edges.filter(
-          (e) => e.target === 'src/core/llm/helper.ts',
-        );
+        const toHelper = report.edges.filter((e) => e.target === 'src/core/llm/helper.ts');
 
         const declarations = toHelper.filter((e) => e.origin === 'src/runtime.ts');
         const references = toHelper.filter((e) => e.origin === callbackOrigin);
@@ -1451,9 +1461,7 @@ export function createRuntime(deps: RuntimeDependencies = {}): { getProvider: ()
         // declaration's.
         expect(references[0]?.origin).toBe(callbackOrigin);
         expect(references[0]?.origin).toContain('#createTransport@');
-        expect(references[0]?.sourceLocation).toBe(
-          callbackOrigin?.split('@')[1],
-        );
+        expect(references[0]?.sourceLocation).toBe(callbackOrigin?.split('@')[1]);
         expect(references[0]?.sourceLocation).not.toBe(declarations[0]?.sourceLocation);
 
         // No edge is counted twice under both origins.
@@ -1510,9 +1518,7 @@ export function createRuntime(deps: RuntimeDependencies = {}): { getProvider: ()
         // The callback's own reference edge is the only callback-origin edge to
         // the helper, so a declaration re-attributed to the callback unit would
         // show up as a second row here.
-        expect(
-          callbackEdges.filter((e) => e.target === 'src/core/llm/helper.ts'),
-        ).toHaveLength(1);
+        expect(callbackEdges.filter((e) => e.target === 'src/core/llm/helper.ts')).toHaveLength(1);
       },
     );
   });
@@ -1678,10 +1684,16 @@ describe('exclusion classification (§11.5.4 B)', () => {
 
 describe('source locations are 1-based', () => {
   it('reports the first character of a file as 1:1', () => {
-    withFixture({ 'src/a.ts': `import { b } from './b.js';\nexport const a = b;\n`, 'src/b.ts': `export const b = 1;\n` }, (ws) => {
-      const sf = ws.program.getSourceFile(`${ws.rootDir}/src/a.ts`)!;
-      expect(sourceLocation(sf, 0)).toBe('1:1');
-    });
+    withFixture(
+      {
+        'src/a.ts': `import { b } from './b.js';\nexport const a = b;\n`,
+        'src/b.ts': `export const b = 1;\n`,
+      },
+      (ws) => {
+        const sf = ws.program.getSourceFile(`${ws.rootDir}/src/a.ts`)!;
+        expect(sourceLocation(sf, 0)).toBe('1:1');
+      },
+    );
   });
 
   it('records the callback origin at 262:26, not the 0-based 261:25', () => {
@@ -1700,7 +1712,9 @@ describe('mixed import declarations preserve edge identity', () => {
       },
       (ws) => {
         const sf = ws.program.getSourceFile(`${ws.rootDir}/src/a.ts`)!;
-        const edges = collectEdges(ws, sf, 'src/a.ts').filter((e) => e.resolved.target === 'src/t.ts');
+        const edges = collectEdges(ws, sf, 'src/a.ts').filter(
+          (e) => e.resolved.target === 'src/t.ts',
+        );
         expect(edges.map((e) => e.edgeKind).sort()).toEqual(['static-import', 'type-only']);
         expect(edges[0]?.sourceLocation).toBe(edges[1]?.sourceLocation);
       },

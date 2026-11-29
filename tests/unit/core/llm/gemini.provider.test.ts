@@ -77,12 +77,16 @@ function bodyOf(call: RecordedCall): Record<string, unknown> {
   return JSON.parse(call.body) as Record<string, unknown>;
 }
 
-function completedInteraction(text: string, status = 'completed'): unknown {
+/** A generateContent success body with one candidate carrying `text`. */
+function completedInteraction(text: string, finishReason = 'STOP'): unknown {
   return {
-    id: 'interaction-1',
-    status,
-    steps: [{ type: 'model_output', content: [{ type: 'text', text }] }],
-    usage: { total_input_tokens: 7, total_output_tokens: 3, total_tokens: 10 },
+    candidates: [
+      {
+        content: { role: 'model', parts: [{ text }] },
+        finishReason,
+      },
+    ],
+    usageMetadata: { promptTokenCount: 7, candidatesTokenCount: 3, totalTokenCount: 10 },
   };
 }
 
@@ -112,12 +116,26 @@ describe('M4.2 assertion 2 — complete() issues exactly one request', () => {
     expect(transport.calls).toHaveLength(1);
   });
 
-  it('posts to the fixed Interactions endpoint and nowhere else', async () => {
+  it('posts to the model-scoped generateContent endpoint and nowhere else', async () => {
     const transport = recordingTransport();
     await provider(transport).complete(request());
     expect(transport.calls[0]?.url).toBe(
-      'https://generativelanguage.googleapis.com/v1beta/interactions',
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
     );
+  });
+
+  it('names the alias’s own model in the path', async () => {
+    for (const [model, vendorId] of [
+      ['default', 'gemini-2.5-flash'],
+      ['fast', 'gemini-2.5-flash-lite'],
+      ['high-quality', 'gemini-2.5-pro'],
+    ] as const) {
+      const transport = recordingTransport();
+      await provider(transport, { model }).complete(request());
+      expect(transport.calls[0]?.url).toBe(
+        `https://generativelanguage.googleapis.com/v1beta/models/${vendorId}:generateContent`,
+      );
+    }
   });
 
   it('sends a JSON content-type header', async () => {
@@ -135,26 +153,36 @@ describe('M4.2 assertion 2 — complete() issues exactly one request', () => {
       expect(name.toLowerCase()).not.toBe('authorization');
     }
   });
-});
 
-describe('M4.2 assertion 3 — store: false on every applicable request', () => {
-  it('includes store: false on a normal request', async () => {
+  it('keeps the key out of the URL as well', async () => {
     const transport = recordingTransport();
     await provider(transport).complete(request());
-    expect(bodyOf(transport.calls[0] as RecordedCall)['store']).toBe(false);
+    expect(transport.calls[0]?.url).not.toMatch(/[?&]key=/);
   });
+});
 
-  it('includes store: false when a system instruction is present', async () => {
+describe('M4.2 assertion 3 — the model travels in the path, never in the body', () => {
+  it('omits a model field from the body', async () => {
     const transport = recordingTransport();
-    await provider(transport).complete(request({ systemInstruction: 'be brief' }));
-    expect(bodyOf(transport.calls[0] as RecordedCall)['store']).toBe(false);
+    await provider(transport).complete(request());
+    expect(bodyOf(transport.calls[0] as RecordedCall)).not.toHaveProperty('model');
   });
 
-  it('includes store: false on every model alias', async () => {
-    for (const model of ['default', 'fast', 'high-quality']) {
-      const transport = recordingTransport();
-      await provider(transport, { model }).complete(request());
-      expect(bodyOf(transport.calls[0] as RecordedCall)['store']).toBe(false);
+  it('sends only contents and generationConfig for a bare request', async () => {
+    const transport = recordingTransport();
+    await provider(transport).complete(request());
+    expect(Object.keys(bodyOf(transport.calls[0] as RecordedCall)).sort()).toEqual([
+      'contents',
+      'generationConfig',
+    ]);
+  });
+
+  it('sends no Interactions-era fields', async () => {
+    const transport = recordingTransport();
+    await provider(transport).complete(request());
+    const body = bodyOf(transport.calls[0] as RecordedCall);
+    for (const legacy of ['input', 'store', 'generation_config', 'steps']) {
+      expect(body).not.toHaveProperty(legacy);
     }
   });
 });
@@ -165,37 +193,37 @@ describe('M4.2 assertion 4 — temperature is never transmitted', () => {
     await provider(transport).complete(request({ temperature: 0.7 }));
     const body = bodyOf(transport.calls[0] as RecordedCall);
     expect(body).not.toHaveProperty('temperature');
-    expect(body['generation_config']).not.toHaveProperty('temperature');
+    expect(body['generationConfig']).not.toHaveProperty('temperature');
   });
 
   it('sends no sampling parameter at all', async () => {
     const transport = recordingTransport();
     await provider(transport).complete(request({ temperature: 0.2 }));
     const body = bodyOf(transport.calls[0] as RecordedCall);
-    expect(Object.keys(body['generation_config'] as object)).toEqual(['max_output_tokens']);
+    expect(Object.keys(body['generationConfig'] as object)).toEqual(['maxOutputTokens']);
   });
 });
 
-describe('M4.2 assertion 5 — max_output_tokens is copied unmodified', () => {
-  it('places the request value on generation_config.max_output_tokens', async () => {
+describe('M4.2 assertion 5 — maxOutputTokens is copied unmodified', () => {
+  it('places the request value on generationConfig.maxOutputTokens', async () => {
     const transport = recordingTransport();
     await provider(transport).complete(request({ maxOutputTokens: 1234 }));
     const body = bodyOf(transport.calls[0] as RecordedCall);
-    expect(body['generation_config']).toEqual({ max_output_tokens: 1234 });
+    expect(body['generationConfig']).toEqual({ maxOutputTokens: 1234 });
   });
 
   it('never clamps a large value', async () => {
     const transport = recordingTransport();
     await provider(transport).complete(request({ maxOutputTokens: 32768 }));
     const body = bodyOf(transport.calls[0] as RecordedCall);
-    expect((body['generation_config'] as Record<string, unknown>)['max_output_tokens']).toBe(32768);
+    expect((body['generationConfig'] as Record<string, unknown>)['maxOutputTokens']).toBe(32768);
   });
 
   it('never raises a small value', async () => {
     const transport = recordingTransport();
     await provider(transport).complete(request({ maxOutputTokens: 1 }));
     const body = bodyOf(transport.calls[0] as RecordedCall);
-    expect((body['generation_config'] as Record<string, unknown>)['max_output_tokens']).toBe(1);
+    expect((body['generationConfig'] as Record<string, unknown>)['maxOutputTokens']).toBe(1);
   });
 });
 
@@ -203,25 +231,26 @@ describe('M4.2 assertion 6 — model alias mapping', () => {
   it('maps default to the current vendor id', async () => {
     const transport = recordingTransport();
     await provider(transport, { model: 'default' }).complete(request());
-    expect(bodyOf(transport.calls[0] as RecordedCall)['model']).toBe('gemini-2.5-flash');
+    expect(transport.calls[0]?.url).toContain('/models/gemini-2.5-flash:');
   });
 
   it('maps fast to the current vendor id', async () => {
     const transport = recordingTransport();
     await provider(transport, { model: 'fast' }).complete(request());
-    expect(bodyOf(transport.calls[0] as RecordedCall)['model']).toBe('gemini-2.5-flash-lite');
+    expect(transport.calls[0]?.url).toContain('/models/gemini-2.5-flash-lite:');
   });
 
   it('maps high-quality to the current vendor id', async () => {
     const transport = recordingTransport();
     await provider(transport, { model: 'high-quality' }).complete(request());
-    expect(bodyOf(transport.calls[0] as RecordedCall)['model']).toBe('gemini-2.5-pro');
+    expect(transport.calls[0]?.url).toContain('/models/gemini-2.5-pro:');
   });
 
   it('never transmits the logical alias itself', async () => {
     const transport = recordingTransport();
     await provider(transport, { model: 'fast' }).complete(request());
-    expect(bodyOf(transport.calls[0] as RecordedCall)['model']).not.toBe('fast');
+    expect(transport.calls[0]?.url).not.toContain('models/fast');
+    expect(transport.calls[0]?.body).not.toContain('"fast"');
   });
 
   it('reports the logical name, not the vendor id, on the response', async () => {
@@ -236,44 +265,50 @@ describe('M4.2 assertion 6 — model alias mapping', () => {
   });
 });
 
-describe('M4.2 assertion 7 — three-valued truncation from status', () => {
-  it('maps completed to false', async () => {
-    const transport = recordingTransport(() => ok(completedInteraction('done', 'completed')));
+describe('M4.2 assertion 7 — three-valued truncation from finishReason', () => {
+  it('maps STOP to false', async () => {
+    const transport = recordingTransport(() => ok(completedInteraction('done', 'STOP')));
     const response = await provider(transport).complete(request());
     expect(response.truncated).toBe(false);
   });
 
-  it('maps incomplete to true', async () => {
-    const transport = recordingTransport(() => ok(completedInteraction('partial', 'incomplete')));
+  it('maps MAX_TOKENS to true', async () => {
+    const transport = recordingTransport(() => ok(completedInteraction('partial', 'MAX_TOKENS')));
     const response = await provider(transport).complete(request());
     expect(response.truncated).toBe(true);
   });
 
-  it('maps an absent status to null', async () => {
+  it('maps an absent finishReason to null', async () => {
     const transport = recordingTransport(() =>
-      ok({ steps: [{ type: 'model_output', content: [{ type: 'text', text: 'x' }] }] }),
+      ok({ candidates: [{ content: { parts: [{ text: 'x' }] } }] }),
     );
     const response = await provider(transport).complete(request());
     expect(response.truncated).toBeNull();
   });
 
-  it('maps an unrecognised status to null, never false', async () => {
-    const transport = recordingTransport(() => ok(completedInteraction('x', 'in_progress')));
+  it('maps a safety stop to null, never false', async () => {
+    const transport = recordingTransport(() => ok(completedInteraction('x', 'SAFETY')));
     const response = await provider(transport).complete(request());
     expect(response.truncated).toBeNull();
   });
 
-  it('treats failed as an error rather than a response', async () => {
-    const transport = recordingTransport(() => ok(completedInteraction('x', 'failed')));
+  it('treats a blocked prompt as an error rather than a response', async () => {
+    const transport = recordingTransport(() =>
+      ok({
+        promptFeedback: {
+          blockReason: 'SAFETY',
+          safetyRatings: [{ category: 'HARM_CATEGORY_HATE_SPEECH', probability: 'HIGH' }],
+        },
+      }),
+    );
     await expect(provider(transport).complete(request())).rejects.toBeInstanceOf(LlmError);
   });
 
-  it('names the documented errors[].code and never the vendor message', async () => {
+  it('names the block reason and never the vendor message', async () => {
     const transport = recordingTransport(() =>
       ok({
-        id: 'interaction-1',
-        status: 'failed',
-        errors: [{ code: 'safety', message: 'blocked: this message quotes request text' }],
+        promptFeedback: { blockReason: 'PROHIBITED_CONTENT' },
+        error: { message: 'blocked: this message quotes request text' },
       }),
     );
 
@@ -282,52 +317,38 @@ describe('M4.2 assertion 7 — three-valued truncation from status', () => {
       .catch((caught: unknown) => caught);
 
     expect(error).toBeInstanceOf(LlmError);
-    expect((error as LlmError).message).toBe('Gemini interaction failed (safety)');
+    expect((error as LlmError).message).toBe('Gemini blocked the prompt (PROHIBITED_CONTENT)');
     expect((error as LlmError).message).not.toContain('request text');
-  });
-
-  it('treats requires_action as invalid_response', async () => {
-    const transport = recordingTransport(() => ok(completedInteraction('x', 'requires_action')));
-    await expect(provider(transport).complete(request())).rejects.toMatchObject({
-      kind: 'invalid_response',
-    });
-  });
-
-  it('treats requires_continuation as invalid_response', async () => {
-    const transport = recordingTransport(() =>
-      ok(completedInteraction('x', 'requires_continuation')),
-    );
-    await expect(provider(transport).complete(request())).rejects.toMatchObject({
-      kind: 'invalid_response',
-    });
+    expect((error as LlmError).kind).toBe('invalid_request');
   });
 });
 
-describe('M4.2 assertion 8 — non-2xx maps by documented error.code', () => {
+describe('M4.2 assertion 8 — non-2xx maps by documented error.status', () => {
   const cases: readonly {
     readonly status: number;
     readonly code: string;
     readonly kind: string;
   }[] = [
-    { status: 401, code: 'authentication', kind: 'authentication' },
-    { status: 403, code: 'permission_denied', kind: 'authentication' },
-    { status: 400, code: 'invalid_request', kind: 'invalid_request' },
-    { status: 400, code: 'parameter_unknown', kind: 'invalid_request' },
-    { status: 404, code: 'model_not_found', kind: 'invalid_request' },
-    { status: 409, code: 'aborted', kind: 'timeout' },
-    { status: 429, code: 'rate_limit_exceeded', kind: 'rate_limit' },
-    { status: 429, code: 'quota_exceeded', kind: 'rate_limit' },
-    { status: 499, code: 'cancelled', kind: 'timeout' },
-    { status: 500, code: 'api_error', kind: 'unavailable' },
-    { status: 503, code: 'service_unavailable', kind: 'unavailable' },
-    { status: 504, code: 'deadline_exceeded', kind: 'timeout' },
+    { status: 401, code: 'UNAUTHENTICATED', kind: 'authentication' },
+    { status: 403, code: 'PERMISSION_DENIED', kind: 'authentication' },
+    { status: 400, code: 'INVALID_ARGUMENT', kind: 'invalid_request' },
+    { status: 400, code: 'FAILED_PRECONDITION', kind: 'invalid_request' },
+    { status: 404, code: 'NOT_FOUND', kind: 'invalid_request' },
+    { status: 429, code: 'RESOURCE_EXHAUSTED', kind: 'rate_limit' },
+    { status: 500, code: 'INTERNAL', kind: 'unavailable' },
+    { status: 503, code: 'UNAVAILABLE', kind: 'unavailable' },
+    { status: 504, code: 'DEADLINE_EXCEEDED', kind: 'timeout' },
+    { status: 499, code: 'CANCELLED', kind: 'timeout' },
+    { status: 500, code: 'DATA_LOSS', kind: 'invalid_response' },
   ];
 
   for (const { status, code, kind } of cases) {
     it(`maps ${code} (HTTP ${status}) to ${kind}`, async () => {
       const transport = recordingTransport(() => ({
         status,
-        body: JSON.stringify({ error: { code, message: 'vendor text' } }),
+        // Real bodies carry the numeric HTTP status in `code` and the string
+        // enum in `status`; the message can quote request content.
+        body: JSON.stringify({ error: { code: status, status: code, message: 'vendor text' } }),
       }));
       const error = await provider(transport)
         .complete(request())
@@ -343,10 +364,10 @@ describe('M4.2 assertion 8 — non-2xx maps by documented error.code', () => {
     });
   }
 
-  it('falls back to the HTTP status when the code is unlisted', async () => {
+  it('falls back to the HTTP status when the status is unlisted', async () => {
     const transport = recordingTransport(() => ({
       status: 429,
-      body: JSON.stringify({ error: { code: 'some_new_code', message: 'x' } }),
+      body: JSON.stringify({ error: { code: 429, status: 'SOME_NEW_CODE', message: 'x' } }),
     }));
     await expect(provider(transport).complete(request())).rejects.toMatchObject({
       kind: 'rate_limit',
@@ -367,11 +388,28 @@ describe('M4.2 assertion 8 — non-2xx maps by documented error.code', () => {
     });
   });
 
-  it('names the documented code without forwarding the vendor message', async () => {
+  it('maps a 404 for an unknown model to a non-retryable invalid_request', async () => {
+    const transport = recordingTransport(() => ({
+      status: 404,
+      body: JSON.stringify({
+        error: {
+          code: 404,
+          status: 'NOT_FOUND',
+          message: 'models/gemini-9-omega is not found',
+        },
+      }),
+    }));
+    await expect(provider(transport).complete(request())).rejects.toMatchObject({
+      kind: 'invalid_request',
+      retryable: false,
+    });
+  });
+
+  it('names the documented status without forwarding the vendor message', async () => {
     const transport = recordingTransport(() => ({
       status: 400,
       body: JSON.stringify({
-        error: { code: 'parameter_unknown', message: 'prompt text echoed back here' },
+        error: { code: 400, status: 'INVALID_ARGUMENT', message: 'prompt text echoed back here' },
       }),
     }));
     const error = await provider(transport)
@@ -379,7 +417,7 @@ describe('M4.2 assertion 8 — non-2xx maps by documented error.code', () => {
       .then(() => undefined)
       .catch((caught: unknown) => caught as LlmError);
 
-    expect(error?.message).toContain('parameter_unknown');
+    expect(error?.message).toContain('INVALID_ARGUMENT');
     expect(error?.message).not.toContain('prompt text echoed back here');
   });
 });
@@ -411,14 +449,17 @@ describe('M4.2 assertion 9 — an unknown alias fails at construction', () => {
   });
 });
 
-describe('M4.2 assertion 10 — text is joined over model_output steps only', () => {
-  it('concatenates text across multiple model_output steps', async () => {
+describe('M4.2 assertion 10 — text is read from the first candidate', () => {
+  it('joins multiple text parts of the first candidate', async () => {
     const transport = recordingTransport(() =>
       ok({
-        status: 'completed',
-        steps: [
-          { type: 'model_output', content: [{ type: 'text', text: 'Hello ' }] },
-          { type: 'model_output', content: [{ type: 'text', text: 'world' }] },
+        candidates: [
+          {
+            content: {
+              parts: [{ text: 'Hello ' }, { text: 'world' }],
+            },
+            finishReason: 'STOP',
+          },
         ],
       }),
     );
@@ -426,13 +467,16 @@ describe('M4.2 assertion 10 — text is joined over model_output steps only', ()
     expect(response.text).toBe('Hello world');
   });
 
-  it('ignores thought steps that carry text', async () => {
+  it('ignores thinking parts that carry text', async () => {
     const transport = recordingTransport(() =>
       ok({
-        status: 'completed',
-        steps: [
-          { type: 'thought', content: [{ type: 'text', text: 'SECRET REASONING' }] },
-          { type: 'model_output', content: [{ type: 'text', text: 'visible answer' }] },
+        candidates: [
+          {
+            content: {
+              parts: [{ text: 'SECRET REASONING', thought: true }, { text: 'visible answer' }],
+            },
+            finishReason: 'STOP',
+          },
         ],
       }),
     );
@@ -441,29 +485,47 @@ describe('M4.2 assertion 10 — text is joined over model_output steps only', ()
     expect(response.text).not.toContain('SECRET REASONING');
   });
 
-  it('joins multiple text parts inside one model_output step', async () => {
+  it('ignores non-text parts without stringifying them', async () => {
     const transport = recordingTransport(() =>
       ok({
-        status: 'completed',
-        steps: [
+        candidates: [
           {
-            type: 'model_output',
-            content: [
-              { type: 'text', text: 'part one ' },
-              { type: 'text', text: 'part two' },
-            ],
+            content: {
+              parts: [{ inlineData: { mimeType: 'image/png', data: 'AAAA' } }, { text: 'caption' }],
+            },
+            finishReason: 'STOP',
           },
         ],
       }),
     );
     const response = await provider(transport).complete(request());
-    expect(response.text).toBe('part one part two');
+    expect(response.text).toBe('caption');
+  });
+
+  it('reads only the first candidate', async () => {
+    const transport = recordingTransport(() =>
+      ok({
+        candidates: [
+          { content: { parts: [{ text: 'first' }] }, finishReason: 'STOP' },
+          { content: { parts: [{ text: 'second' }] }, finishReason: 'STOP' },
+        ],
+      }),
+    );
+    const response = await provider(transport).complete(request());
+    expect(response.text).toBe('first');
   });
 });
 
 describe('M4.2 assertion 11 — empty output is an error', () => {
-  it('throws LlmEmptyResponseError when no model_output text exists', async () => {
-    const transport = recordingTransport(() => ok({ status: 'completed', steps: [] }));
+  it('throws LlmEmptyResponseError when the candidate carries no parts', async () => {
+    const transport = recordingTransport(() => ok({ candidates: [{ content: { parts: [] } }] }));
+    await expect(provider(transport).complete(request())).rejects.toBeInstanceOf(
+      LlmEmptyResponseError,
+    );
+  });
+
+  it('throws LlmEmptyResponseError when there are no candidates', async () => {
+    const transport = recordingTransport(() => ok({ candidates: [] }));
     await expect(provider(transport).complete(request())).rejects.toBeInstanceOf(
       LlmEmptyResponseError,
     );
@@ -483,8 +545,15 @@ describe('M4.2 assertion 11 — empty output is an error', () => {
     });
   });
 
-  it('treats a missing steps array as invalid_response', async () => {
-    const transport = recordingTransport(() => ok({ status: 'completed' }));
+  it('treats a missing candidates array as invalid_response', async () => {
+    const transport = recordingTransport(() => ok({ usageMetadata: {} }));
+    await expect(provider(transport).complete(request())).rejects.toMatchObject({
+      kind: 'invalid_response',
+    });
+  });
+
+  it('treats a non-JSON body as invalid_response', async () => {
+    const transport = recordingTransport(() => ({ status: 200, body: '<html>ok</html>' }));
     await expect(provider(transport).complete(request())).rejects.toMatchObject({
       kind: 'invalid_response',
     });
@@ -492,12 +561,9 @@ describe('M4.2 assertion 11 — empty output is an error', () => {
 });
 
 describe('M4.2 assertion 12 — absent usage yields null, never zero', () => {
-  it('reports null counts when usage is absent', async () => {
+  it('reports null counts when usageMetadata is absent', async () => {
     const transport = recordingTransport(() =>
-      ok({
-        status: 'completed',
-        steps: [{ type: 'model_output', content: [{ type: 'text', text: 'x' }] }],
-      }),
+      ok({ candidates: [{ content: { parts: [{ text: 'x' }] }, finishReason: 'STOP' }] }),
     );
     const response = await provider(transport).complete(request());
     expect(response.usage).toEqual({ inputTokens: null, outputTokens: null, totalTokens: null });
@@ -506,9 +572,8 @@ describe('M4.2 assertion 12 — absent usage yields null, never zero', () => {
   it('reports null for individual absent usage fields', async () => {
     const transport = recordingTransport(() =>
       ok({
-        status: 'completed',
-        steps: [{ type: 'model_output', content: [{ type: 'text', text: 'x' }] }],
-        usage: { total_input_tokens: 5 },
+        candidates: [{ content: { parts: [{ text: 'x' }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 5 },
       }),
     );
     const response = await provider(transport).complete(request());
@@ -518,9 +583,8 @@ describe('M4.2 assertion 12 — absent usage yields null, never zero', () => {
   it('maps reported usage fields', async () => {
     const transport = recordingTransport(() =>
       ok({
-        status: 'completed',
-        steps: [{ type: 'model_output', content: [{ type: 'text', text: 'x' }] }],
-        usage: { total_input_tokens: 11, total_output_tokens: 22, total_tokens: 33 },
+        candidates: [{ content: { parts: [{ text: 'x' }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 11, candidatesTokenCount: 22, totalTokenCount: 33 },
       }),
     );
     const response = await provider(transport).complete(request());
@@ -530,34 +594,59 @@ describe('M4.2 assertion 12 — absent usage yields null, never zero', () => {
   it('never substitutes zero for an absent count', async () => {
     const transport = recordingTransport(() =>
       ok({
-        status: 'completed',
-        steps: [{ type: 'model_output', content: [{ type: 'text', text: 'x' }] }],
-        usage: {},
+        candidates: [{ content: { parts: [{ text: 'x' }] }, finishReason: 'STOP' }],
+        usageMetadata: {},
       }),
     );
     const response = await provider(transport).complete(request());
     expect(response.usage.inputTokens).not.toBe(0);
     expect(response.usage.inputTokens).toBeNull();
   });
+
+  it('ignores the retired total_* field names', async () => {
+    const transport = recordingTransport(() =>
+      ok({
+        candidates: [{ content: { parts: [{ text: 'x' }] }, finishReason: 'STOP' }],
+        usage: { total_input_tokens: 11, total_output_tokens: 22, total_tokens: 33 },
+      }),
+    );
+    const response = await provider(transport).complete(request());
+    expect(response.usage).toEqual({ inputTokens: null, outputTokens: null, totalTokens: null });
+  });
 });
 
 describe('M4.2 — request prompt mapping and system instruction', () => {
-  it('sends the prompt verbatim as input', async () => {
+  it('sends the prompt verbatim inside contents[0].parts[0].text', async () => {
     const transport = recordingTransport();
     await provider(transport).complete(request({ prompt: 'translate this: héllo' }));
-    expect(bodyOf(transport.calls[0] as RecordedCall)['input']).toBe('translate this: héllo');
+    const body = bodyOf(transport.calls[0] as RecordedCall);
+    expect(body['contents']).toEqual([
+      { role: 'user', parts: [{ text: 'translate this: héllo' }] },
+    ]);
   });
 
-  it('omits system_instruction when undefined', async () => {
+  it('omits systemInstruction when undefined', async () => {
     const transport = recordingTransport();
     await provider(transport).complete(request());
-    expect(bodyOf(transport.calls[0] as RecordedCall)).not.toHaveProperty('system_instruction');
+    expect(bodyOf(transport.calls[0] as RecordedCall)).not.toHaveProperty('systemInstruction');
   });
 
-  it('sends system_instruction as a plain string when defined', async () => {
+  it('sends systemInstruction as a parts array when defined', async () => {
     const transport = recordingTransport();
     await provider(transport).complete(request({ systemInstruction: 'be terse' }));
-    expect(bodyOf(transport.calls[0] as RecordedCall)['system_instruction']).toBe('be terse');
+    expect(bodyOf(transport.calls[0] as RecordedCall)['systemInstruction']).toEqual({
+      parts: [{ text: 'be terse' }],
+    });
+  });
+
+  it('keeps the prompt and the system instruction separate', async () => {
+    const transport = recordingTransport();
+    await provider(transport).complete(
+      request({ prompt: 'the article', systemInstruction: 'translate to zh-TW' }),
+    );
+    const body = bodyOf(transport.calls[0] as RecordedCall);
+    expect(body['contents']).toEqual([{ role: 'user', parts: [{ text: 'the article' }] }]);
+    expect(body['systemInstruction']).toEqual({ parts: [{ text: 'translate to zh-TW' }] });
   });
 
   it('sends no stream or background flag', async () => {
@@ -636,10 +725,20 @@ describe('M4.2 — no second network egress path', () => {
   });
 
   it('imports the transport module for its type only', () => {
+    // Section 9.5.3.1 closes the adapter over itself and `llm.errors`: the URL
+    // is built inside the adapter rather than taken from the boundary module.
     const valueImports = [
       ...source.matchAll(/^import\s+(?!type\b)[^;]*?from\s+['"]([^'"]+)['"]/gm),
     ].map((match) => match[1] ?? '');
     expect(valueImports).not.toContain('./gemini.transport.js');
+  });
+
+  it('builds a URL on the same origin the transport enforces', async () => {
+    const { GEMINI_ORIGIN } =
+      await import('../../../../src/core/llm/providers/gemini.transport.js');
+    const transport = recordingTransport();
+    await provider(transport).complete(request());
+    expect(new URL(transport.calls[0]?.url ?? '').origin).toBe(GEMINI_ORIGIN);
   });
 
   it('reaches the network only through the injected transport', async () => {

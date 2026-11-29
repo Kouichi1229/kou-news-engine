@@ -2,7 +2,6 @@ import {
   LlmConfigurationError,
   LlmEmptyResponseError,
   LlmError,
-  LlmTimeoutError,
   type LlmErrorKind,
 } from '../llm.errors.js';
 import type { LlmProvider } from '../llm.provider.js';
@@ -11,7 +10,7 @@ import type { LlmProviderConfig } from '../provider.factory.js';
 import type { GeminiTransport } from './gemini.transport.js';
 
 /**
- * The Gemini adapter for the Interactions API.
+ * The Gemini adapter for the `generateContent` REST API.
  *
  * Vendor-free above this file: it implements `LlmProvider` and speaks only
  * `LlmRequest` / `LlmResponse` / `LlmError` to its callers. It opens no socket —
@@ -22,6 +21,27 @@ import type { GeminiTransport } from './gemini.transport.js';
  * (Section 11.1.4). The key lives only inside the transport's send boundary.
  */
 
+/**
+ * The API origin, repeated from the transport module on purpose.
+ *
+ * Section 9.5.3.1 closes the adapter over itself and `llm.errors` alone: a
+ * value-level import of the transport boundary is a finding. The transport
+ * re-asserts this origin before any socket exists, so a drift between the two
+ * literals fails closed instead of reaching a foreign host.
+ */
+const GEMINI_API_ORIGIN = 'https://generativelanguage.googleapis.com';
+
+/**
+ * The generateContent URL for one vendor model id.
+ *
+ * The model is a path segment, not a body field, so it is encoded rather than
+ * interpolated: a configured id must not be able to add a path segment or a
+ * query parameter.
+ */
+function generateContentUrl(vendorModelId: string): string {
+  return `${GEMINI_API_ORIGIN}/v1beta/models/${encodeURIComponent(vendorModelId)}:generateContent`;
+}
+
 /** Adapter configuration: provider-wide settings, with the credential excluded. */
 export type GeminiProviderConfig = Omit<LlmProviderConfig, 'apiKey'>;
 
@@ -29,10 +49,6 @@ export type GeminiProviderConfig = Omit<LlmProviderConfig, 'apiKey'>;
 export interface GeminiProviderDeps {
   readonly transport: GeminiTransport;
 }
-
-const GEMINI_ORIGIN = 'https://generativelanguage.googleapis.com';
-const GEMINI_INTERACTIONS_PATH = '/v1beta/interactions';
-const GEMINI_INTERACTIONS_URL = `${GEMINI_ORIGIN}${GEMINI_INTERACTIONS_PATH}`;
 
 /**
  * Ratified logical-name → vendor-id table (O-1, Section 11.1.1).
@@ -53,6 +69,13 @@ const MODEL_IDS: Readonly<Record<string, string>> = {
  * fall back to the HTTP status, which is the vendor's own documented fallback.
  */
 const KIND_BY_VENDOR_CODE: Readonly<Record<string, LlmErrorKind>> = {
+  // Real generateContent failures carry an UPPER_SNAKE `error.status`
+  // (RESOURCE_EXHAUSTED, NOT_FOUND, ...); the keys are matched lower-cased.
+  resource_exhausted: 'rate_limit',
+  unauthenticated: 'authentication',
+  data_loss: 'invalid_response',
+  internal: 'unavailable',
+  unknown: 'unavailable',
   authentication: 'authentication',
   permission_denied: 'authentication',
   invalid_request: 'invalid_request',
@@ -97,39 +120,25 @@ function kindFromStatus(status: number): LlmErrorKind {
   return 'invalid_request';
 }
 
-/** Reads the documented `error.code` from a failure body, if present. */
+/**
+ * Reads the documented failure status from an error body, if present.
+ *
+ * `generateContent` reports it as `error.status` (a string such as
+ * `RESOURCE_EXHAUSTED`) while `error.code` is the HTTP status as a number. The
+ * string is preferred; a string `code` is accepted for older bodies.
+ */
 function extractErrorCode(body: string): string | undefined {
   try {
     const parsed: unknown = JSON.parse(body);
     if (!isRecord(parsed) || !isRecord(parsed['error'])) return undefined;
-    const code = parsed['error']['code'];
+    const error = parsed['error'];
+    const status = error['status'];
+    if (typeof status === 'string' && status !== '') return status;
+    const code = error['code'];
     return typeof code === 'string' ? code : undefined;
   } catch {
     return undefined;
   }
-}
-
-/**
- * Reads the failure code of a completed call that reports `status: "failed"`.
- *
- * The Interaction resource carries failures in `errors` (an array), not in the
- * `error` object used by HTTP-level failures. Only the code is read; the vendor
- * message can quote request content and is never surfaced (Section 11.6.6).
- */
-function interactionFailureCode(interaction: Record<string, unknown>): string | undefined {
-  const errors = interaction['errors'];
-  if (Array.isArray(errors)) {
-    for (const entry of errors) {
-      if (isRecord(entry) && typeof entry['code'] === 'string') {
-        return entry['code'];
-      }
-    }
-  }
-  const error = interaction['error'];
-  if (isRecord(error) && typeof error['code'] === 'string') {
-    return error['code'];
-  }
-  return undefined;
 }
 
 /**
@@ -142,7 +151,8 @@ function interactionFailureCode(interaction: Record<string, unknown>): string | 
 function classifyHttpFailure(status: number, body: string): LlmError {
   const code = extractErrorCode(body);
   const kind =
-    (code === undefined ? undefined : KIND_BY_VENDOR_CODE[code]) ?? kindFromStatus(status);
+    (code === undefined ? undefined : KIND_BY_VENDOR_CODE[code.toLowerCase()]) ??
+    kindFromStatus(status);
   const detail = code === undefined ? '' : ` (${code})`;
   return new LlmError(kind, `Gemini request failed with HTTP ${status}${detail}`, {
     providerId: 'gemini',
@@ -151,20 +161,19 @@ function classifyHttpFailure(status: number, body: string): LlmError {
 }
 
 /**
- * Builds the Interactions request body (Section 11.6.4.1).
+ * Builds the generateContent request body.
  *
- * `temperature` is dropped by policy, never transmitted (Section 11.1.2).
- * `system_instruction` is omitted rather than sent as `undefined`.
+ * The model is a path segment of the URL, never a body field. `temperature` is
+ * dropped by policy and never transmitted (Section 11.1.2). The system
+ * instruction is omitted rather than sent as `undefined`.
  */
-function buildRequestBody(vendorModelId: string, request: LlmRequest): Record<string, unknown> {
+function buildRequestBody(request: LlmRequest): Record<string, unknown> {
   const body: Record<string, unknown> = {
-    model: vendorModelId,
-    input: request.prompt,
-    generation_config: { max_output_tokens: request.maxOutputTokens },
-    store: false,
+    contents: [{ role: 'user', parts: [{ text: request.prompt }] }],
+    generationConfig: { maxOutputTokens: request.maxOutputTokens },
   };
   if (request.systemInstruction !== undefined) {
-    body['system_instruction'] = request.systemInstruction;
+    body['systemInstruction'] = { parts: [{ text: request.systemInstruction }] };
   }
   return body;
 }
@@ -178,29 +187,41 @@ function buildSignal(request: LlmRequest, config: GeminiProviderConfig): AbortSi
     : AbortSignal.any([request.signal, timeoutSignal]);
 }
 
-/** Joins text across `model_output` steps only; every other step type is ignored. */
-function extractText(steps: readonly unknown[]): string {
+/**
+ * Joins the text parts of the first candidate.
+ *
+ * The documented reply is `candidates[0].content.parts[].text`. Parts without a
+ * string `text` (for example a `thought` part or an inline-data part) are skipped
+ * rather than stringified.
+ */
+function extractCandidateText(candidates: readonly unknown[]): string {
+  const first = candidates[0];
+  if (!isRecord(first)) return '';
+  const content = first['content'];
+  if (!isRecord(content)) return '';
+  const parts = content['parts'];
+  if (!Array.isArray(parts)) return '';
   let text = '';
-  for (const step of steps) {
-    if (!isRecord(step) || step['type'] !== 'model_output') continue;
-    const content = step['content'];
-    if (!Array.isArray(content)) continue;
-    for (const part of content) {
-      if (isRecord(part) && typeof part['text'] === 'string') text += part['text'];
-    }
+  for (const part of parts) {
+    if (!isRecord(part) || typeof part['text'] !== 'string') continue;
+    // A thinking model marks reasoning parts with `thought: true`; those are
+    // never part of the answer.
+    if (part['thought'] === true) continue;
+    text += part['text'];
   }
   return text;
 }
 
 /**
- * Three-valued truncation from the documented `status` (Section 11.6.4.3).
+ * Three-valued truncation from `finishReason`.
  *
- * Absent or unrecognised yields `null`, never `false`: an unknown must not be read
- * as a complete translation.
+ * `MAX_TOKENS` is the only documented truncation signal; anything else that is
+ * not a clean `STOP` — a safety stop, an absent field — yields `null`, never
+ * `false`. An unknown must not be read as a complete translation.
  */
-function truncatedFromStatus(status: unknown): boolean | null {
-  if (status === 'completed') return false;
-  if (status === 'incomplete') return true;
+function truncatedFromFinishReason(reason: unknown): boolean | null {
+  if (reason === 'STOP') return false;
+  if (reason === 'MAX_TOKENS') return true;
   return null;
 }
 
@@ -229,11 +250,14 @@ export class GeminiProvider implements LlmProvider {
   async complete(request: LlmRequest): Promise<LlmResponse> {
     const startedAt = Date.now();
 
-    const { status, body } = await this.transport.send(GEMINI_INTERACTIONS_URL, {
-      body: JSON.stringify(buildRequestBody(this.model.vendorModelId, request)),
-      headers: { 'content-type': 'application/json' },
-      signal: buildSignal(request, this.config),
-    });
+    const { status, body } = await this.transport.send(
+      generateContentUrl(this.model.vendorModelId),
+      {
+        body: JSON.stringify(buildRequestBody(request)),
+        headers: { 'content-type': 'application/json' },
+        signal: buildSignal(request, this.config),
+      },
+    );
 
     if (status < 200 || status >= 300) {
       throw classifyHttpFailure(status, body);
@@ -256,58 +280,44 @@ export class GeminiProvider implements LlmProvider {
       });
     }
 
-    const interactionStatus = parsed['status'];
+    // A blocked prompt comes back with no candidates and a documented reason.
+    // It is an error, never a response with fabricated text (Section 11.1.3).
+    const feedback = parsed['promptFeedback'];
+    if (isRecord(feedback)) {
+      const blockReason = feedback['blockReason'];
+      if (typeof blockReason === 'string' && blockReason !== '') {
+        throw new LlmError('invalid_request', `Gemini blocked the prompt (${blockReason})`, {
+          providerId: 'gemini',
+          statusCode: status,
+        });
+      }
+    }
 
-    // A failed generation is an error, never a response with fabricated text
-    // (Section 11.1.3). The documented code is named; the vendor message is not.
-    if (interactionStatus === 'failed') {
-      const code = interactionFailureCode(parsed);
-      const detail = code === undefined ? '' : ` (${code})`;
-      throw new LlmError('invalid_response', `Gemini interaction failed${detail}`, {
+    const candidates = parsed['candidates'];
+    if (!Array.isArray(candidates)) {
+      throw new LlmError('invalid_response', 'Gemini response was missing candidates', {
         providerId: 'gemini',
         statusCode: status,
       });
     }
 
-    // Phase 4 declares no tools and never requests long decode, so either state
-    // means the service did not get what it asked for (Section 11.6.4.3).
-    if (interactionStatus === 'requires_action' || interactionStatus === 'requires_continuation') {
-      throw new LlmError(
-        'invalid_response',
-        `Gemini interaction requires follow-up (${String(interactionStatus)})`,
-        { providerId: 'gemini', statusCode: status },
-      );
-    }
-
-    if (interactionStatus === 'cancelled') {
-      throw new LlmTimeoutError('Gemini interaction was cancelled', {
-        providerId: 'gemini',
-        statusCode: status,
-      });
-    }
-
-    const steps = parsed['steps'];
-    if (!Array.isArray(steps)) {
-      throw new LlmError('invalid_response', 'Gemini response was missing steps', {
-        providerId: 'gemini',
-        statusCode: status,
-      });
-    }
-
-    const text = extractText(steps);
+    const text = extractCandidateText(candidates);
     if (text.trim() === '') {
-      throw new LlmEmptyResponseError('Gemini returned no model output text', {
+      throw new LlmEmptyResponseError('Gemini returned no candidate text', {
         providerId: 'gemini',
         statusCode: status,
       });
     }
 
-    const rawUsage = parsed['usage'];
+    const firstCandidate = candidates[0];
+    const finishReason = isRecord(firstCandidate) ? firstCandidate['finishReason'] : undefined;
+
+    const rawUsage = parsed['usageMetadata'];
     const usage: LlmUsage = isRecord(rawUsage)
       ? {
-          inputTokens: tokenOrNull(rawUsage['total_input_tokens']),
-          outputTokens: tokenOrNull(rawUsage['total_output_tokens']),
-          totalTokens: tokenOrNull(rawUsage['total_tokens']),
+          inputTokens: tokenOrNull(rawUsage['promptTokenCount']),
+          outputTokens: tokenOrNull(rawUsage['candidatesTokenCount']),
+          totalTokens: tokenOrNull(rawUsage['totalTokenCount']),
         }
       : { inputTokens: null, outputTokens: null, totalTokens: null };
 
@@ -315,7 +325,7 @@ export class GeminiProvider implements LlmProvider {
       text,
       model: this.model.name,
       usage,
-      truncated: truncatedFromStatus(interactionStatus),
+      truncated: truncatedFromFinishReason(finishReason),
       durationMs: Date.now() - startedAt,
     };
   }

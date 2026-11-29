@@ -5,7 +5,7 @@ import type { LlmProvider } from '../../../src/core/llm/llm.provider.js';
 import type { LlmResponse } from '../../../src/core/llm/llm.types.js';
 
 /**
- * Live check against the real Gemini Interactions API.
+ * Live check against the real Gemini generateContent API.
  *
  * Opt-in twice over: `GEMINI_LIVE_TEST=1` and a real `GEMINI_API_KEY`. Without
  * both the suite is skipped, so `npm test` never needs a credential and never
@@ -31,8 +31,8 @@ async function liveProvider(): Promise<LlmProvider> {
   );
 }
 
-describe.skipIf(!enabled)('Gemini Interactions API — live', () => {
-  it('returns model text and usage from POST /v1beta/interactions', async () => {
+describe.skipIf(!enabled)('Gemini generateContent API — live', () => {
+  it('returns model text and usage from POST /v1beta/models/{model}:generateContent', async () => {
     const provider = await liveProvider();
     expect(provider.id).toBe('gemini');
     expect(provider.model).toBe('default');
