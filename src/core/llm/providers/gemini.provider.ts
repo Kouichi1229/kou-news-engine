@@ -41,9 +41,9 @@ const GEMINI_INTERACTIONS_URL = `${GEMINI_ORIGIN}${GEMINI_INTERACTIONS_PATH}`;
  * are application vocabulary and never reach the vendor; only the mapped id does.
  */
 const MODEL_IDS: Readonly<Record<string, string>> = {
-  default: 'gemini-3.8-flash',
-  fast: 'gemini-3.5-flash-lite',
-  'high-quality': 'gemini-4-argon',
+  default: 'gemini-2.5-flash',
+  fast: 'gemini-2.5-flash-lite',
+  'high-quality': 'gemini-2.5-pro',
 };
 
 /**
