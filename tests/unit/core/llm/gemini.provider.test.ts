@@ -120,15 +120,15 @@ describe('M4.2 assertion 2 — complete() issues exactly one request', () => {
     const transport = recordingTransport();
     await provider(transport).complete(request());
     expect(transport.calls[0]?.url).toBe(
-      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent',
     );
   });
 
   it('names the alias’s own model in the path', async () => {
     for (const [model, vendorId] of [
-      ['default', 'gemini-2.5-flash'],
-      ['fast', 'gemini-2.5-flash-lite'],
-      ['high-quality', 'gemini-2.5-pro'],
+      ['default', 'gemini-3.8-flash'],
+      ['fast', 'gemini-3.5-flash-lite'],
+      ['high-quality', 'gemini-4-argon'],
     ] as const) {
       const transport = recordingTransport();
       await provider(transport, { model }).complete(request());
@@ -231,19 +231,19 @@ describe('M4.2 assertion 6 — model alias mapping', () => {
   it('maps default to the current vendor id', async () => {
     const transport = recordingTransport();
     await provider(transport, { model: 'default' }).complete(request());
-    expect(transport.calls[0]?.url).toContain('/models/gemini-2.5-flash:');
+    expect(transport.calls[0]?.url).toContain('/models/gemini-3.8-flash:');
   });
 
   it('maps fast to the current vendor id', async () => {
     const transport = recordingTransport();
     await provider(transport, { model: 'fast' }).complete(request());
-    expect(transport.calls[0]?.url).toContain('/models/gemini-2.5-flash-lite:');
+    expect(transport.calls[0]?.url).toContain('/models/gemini-3.5-flash-lite:');
   });
 
   it('maps high-quality to the current vendor id', async () => {
     const transport = recordingTransport();
     await provider(transport, { model: 'high-quality' }).complete(request());
-    expect(transport.calls[0]?.url).toContain('/models/gemini-2.5-pro:');
+    expect(transport.calls[0]?.url).toContain('/models/gemini-4-argon:');
   });
 
   it('never transmits the logical alias itself', async () => {
@@ -261,7 +261,7 @@ describe('M4.2 assertion 6 — model alias mapping', () => {
 
   it('exposes the mapped vendor id on its model ref', () => {
     const instance = provider(recordingTransport(), { model: 'fast' });
-    expect(instance.model).toEqual({ name: 'fast', vendorModelId: 'gemini-2.5-flash-lite' });
+    expect(instance.model).toEqual({ name: 'fast', vendorModelId: 'gemini-3.5-flash-lite' });
   });
 });
 

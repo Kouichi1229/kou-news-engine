@@ -55,11 +55,16 @@ export interface GeminiProviderDeps {
  *
  * Private on purpose: not exported, not configurable, not in the factory. Aliases
  * are application vocabulary and never reach the vendor; only the mapped id does.
+ *
+ * Do not substitute the 2.5 generation: `gemini-2.5-flash` and `gemini-2.5-pro`
+ * are deprecated, restricted to accounts that used them before the deprecation,
+ * and answer HTTP 404 `NOT_FOUND` for every other key. These three ids are the
+ * documented current models and the documented successors of the 2.5 line.
  */
 const MODEL_IDS: Readonly<Record<string, string>> = {
-  default: 'gemini-2.5-flash',
-  fast: 'gemini-2.5-flash-lite',
-  'high-quality': 'gemini-2.5-pro',
+  default: 'gemini-3.8-flash',
+  fast: 'gemini-3.5-flash-lite',
+  'high-quality': 'gemini-4-argon',
 };
 
 /**

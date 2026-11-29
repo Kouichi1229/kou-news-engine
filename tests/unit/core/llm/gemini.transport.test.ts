@@ -169,7 +169,7 @@ vi.mock('node:https', async (importOriginal) => {
 });
 
 const API_KEY = 'test-key-not-real';
-const URL_UNDER_TEST = `${GEMINI_ORIGIN}/v1beta/models/gemini-2.5-flash:generateContent`;
+const URL_UNDER_TEST = `${GEMINI_ORIGIN}/v1beta/models/gemini-3.8-flash:generateContent`;
 
 function newTransport(timeoutMs?: number) {
   return createGeminiTransport(
@@ -212,7 +212,7 @@ describe('Gemini transport — request construction', () => {
     const [request] = recorded;
     expect(request?.method).toBe('POST');
     expect(request?.hostname).toBe('generativelanguage.googleapis.com');
-    expect(request?.path).toBe('/v1beta/models/gemini-2.5-flash:generateContent');
+    expect(request?.path).toBe('/v1beta/models/gemini-3.8-flash:generateContent');
     expect(request?.headers?.['x-goog-api-key']).toBe(API_KEY);
     expect(request?.body).toBe('{"store":false}');
   });
@@ -221,7 +221,7 @@ describe('Gemini transport — request construction', () => {
     const transport = newTransport();
 
     await expect(
-      transport.send('https://evil.example.com/v1beta/models/gemini-2.5-flash:generateContent', {
+      transport.send('https://evil.example.com/v1beta/models/gemini-3.8-flash:generateContent', {
         body: '{}',
         headers: {},
         signal: new AbortController().signal,
@@ -370,7 +370,7 @@ describe('Gemini transport — redirects and failures', () => {
 
     const transport = newTransport();
     await transport
-      .send('https://evil.example.com/v1beta/models/gemini-2.5-flash:generateContent', {
+      .send('https://evil.example.com/v1beta/models/gemini-3.8-flash:generateContent', {
         body: '{}',
         headers: {},
         signal: new AbortController().signal,
