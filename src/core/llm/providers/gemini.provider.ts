@@ -62,9 +62,9 @@ export interface GeminiProviderDeps {
  * documented current models and the documented successors of the 2.5 line.
  */
 const MODEL_IDS: Readonly<Record<string, string>> = {
-  default: 'gemini-3.8-flash',
-  fast: 'gemini-3.5-flash-lite',
-  'high-quality': 'gemini-4-argon',
+  default: 'gemini-3.5-flash-lite',
+  fast: 'gemini-2.5-flash-lite',
+  'high-quality': 'gemini-3.8-flash',
 };
 
 /**
