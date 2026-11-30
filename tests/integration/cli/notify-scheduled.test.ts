@@ -175,7 +175,7 @@ describe('scheduled entry — it runs the existing publish flow', () => {
     expect(rows).toEqual([{ article_id: 'a1', message_id: 901, status: 'sent' }]);
   });
 
-  it('inherits the deduplication: a second run skips instead of sending', async () => {
+  it('inherits the deduplication: a second run finds an empty queue', async () => {
     const path = temporaryDatabasePath();
     seed(path);
     const { calls, transport } = fakeTransport();
@@ -184,11 +184,9 @@ describe('scheduled entry — it runs the existing publish flow', () => {
     const second = await run(path, { transport });
 
     expect(second.code).toBe(EXIT_SUCCESS);
-    expect(JSON.parse(second.stdout[0] ?? '')).toEqual({
-      status: 'skipped',
-      articleId: 'a1',
-      messageId: 901,
-    });
+    // The published article is excluded by the query, so the run is a no-op rather
+    // than a skip.
+    expect(JSON.parse(second.stdout[0] ?? '')).toEqual({ status: 'no-article' });
     expect(calls()).toBe(1);
   });
 
@@ -342,7 +340,7 @@ describe('scheduled entry — one category', () => {
     expect(rows).toEqual([{ article_id: 'a1', status: 'sent' }]);
   });
 
-  it('keeps the deduplication: the same category article is skipped next time', async () => {
+  it('keeps the deduplication: the same category article is not sent again', async () => {
     const path = temporaryDatabasePath();
     seedCategories(path, [{ id: 'a1', updatedAt: '2026-02-01T00:00:00.000Z', category: '財經' }]);
     const first = fakeTransport();
@@ -352,15 +350,11 @@ describe('scheduled entry — one category', () => {
     const result = await run(path, { transport: second.transport, category: '財經' });
 
     expect(result.code).toBe(EXIT_SUCCESS);
-    expect(JSON.parse(result.stdout[0] ?? '')).toEqual({
-      status: 'skipped',
-      articleId: 'a1',
-      messageId: 901,
-    });
+    expect(JSON.parse(result.stdout[0] ?? '')).toEqual({ status: 'no-article' });
     expect(second.calls()).toBe(0);
   });
 
-  it('publishes the newest article of any category when none is named', async () => {
+  it('publishes the unpublished articles of any category when none is named', async () => {
     const path = temporaryDatabasePath();
     seedCategories(path, [
       { id: 'a1', updatedAt: '2026-02-01T00:00:00.000Z', category: '財經' },
@@ -370,8 +364,11 @@ describe('scheduled entry — one category', () => {
 
     const result = await run(path, { transport });
 
-    expect(JSON.parse(result.stdout[0] ?? '')).toMatchObject({ status: 'sent', articleId: 'a2' });
-    expect(calls()).toBe(1);
+    expect(result.stdout.slice(0, 2).map((line) => JSON.parse(line))).toEqual([
+      { status: 'sent', articleId: 'a2', messageId: 901 },
+      { status: 'sent', articleId: 'a1', messageId: 901 },
+    ]);
+    expect(calls()).toBe(2);
   });
 
   it('reports no-article when that category has nothing to publish', async () => {

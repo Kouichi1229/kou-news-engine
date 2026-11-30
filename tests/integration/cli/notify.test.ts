@@ -5,7 +5,11 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { EXIT_FAILURE, EXIT_SUCCESS } from '../../../src/cli/exit-codes.js';
-import { runNotificationCli, summarizeNotificationRun } from '../../../src/cli/notification.cli.js';
+import {
+  NOTIFICATION_BATCH_LIMIT,
+  runNotificationCli,
+  summarizeNotificationRun,
+} from '../../../src/cli/notification.cli.js';
 import { openDatabase, type SqliteDatabase } from '../../../src/core/persistence/sqlite.js';
 import type { DerivationCategory } from '../../../src/modules/derivation/derivation.service.js';
 import { formatTelegramMessage } from '../../../src/modules/notification/telegram.formatter.js';
@@ -70,6 +74,41 @@ function derive(
          (article_id, title_zh, summary_zh, category, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?)`,
       [articleId, `標題 ${articleId}`, `摘要 ${articleId}`, category, updatedAt, updatedAt],
+    );
+  });
+}
+
+/** A derivation whose `created_at` and `updated_at` differ, i.e. one re-derived later. */
+function deriveAt(
+  database: SqliteDatabase,
+  articleId: string,
+  times: { readonly createdAt: string; readonly updatedAt: string },
+  category: string | null = '財經',
+): void {
+  database.query((connection) => {
+    connection.all(
+      `INSERT INTO article_derived
+         (article_id, title_zh, summary_zh, category, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [
+        articleId,
+        `標題 ${articleId}`,
+        `摘要 ${articleId}`,
+        category,
+        times.createdAt,
+        times.updatedAt,
+      ],
+    );
+  });
+}
+
+/** An article already announced, as a previous run would have left it. */
+function markSent(database: SqliteDatabase, articleId: string, messageId = 500): void {
+  database.query((connection) => {
+    connection.all(
+      `INSERT INTO notification_delivery (article_id, message_id, status, created_at)
+       VALUES (?, ?, 'sent', '2026-02-02T00:00:00.000Z')`,
+      [articleId, messageId],
     );
   });
 }
@@ -163,8 +202,8 @@ async function run(
   return { code, stdout, stderr };
 }
 
-describe('notify CLI — publishing the newest derived article', () => {
-  it('sends only the most recently updated article and reports both ids', async () => {
+describe('notify CLI — publishing the newest unpublished articles', () => {
+  it('sends every unpublished article, newest summary first, and reports each id', async () => {
     const database = openDatabase({ path: ':memory:' });
     seed(database, [
       { id: 'a1', order: 1 },
@@ -177,13 +216,12 @@ describe('notify CLI — publishing the newest derived article', () => {
     const result = await run({ transport, database });
 
     expect(result.code).toBe(EXIT_SUCCESS);
-    expect(JSON.parse(result.stdout[0] ?? '')).toEqual({
-      status: 'sent',
-      articleId: 'a2',
-      messageId: 777,
-    });
     expect(result.stderr).toEqual([]);
-    expect(calls).toHaveLength(1);
+    expect(result.stdout.slice(0, 2).map((line) => JSON.parse(line))).toEqual([
+      { status: 'sent', articleId: 'a2', messageId: 777 },
+      { status: 'sent', articleId: 'a1', messageId: 777 },
+    ]);
+    expect(calls).toHaveLength(2);
     expect(calls[0]?.url).toBe(`${TELEGRAM_API_ORIGIN}/bot${TOKEN}/sendMessage`);
     expect(calls[0]?.payload).toEqual({
       chat_id: CHAT_ID,
@@ -193,6 +231,15 @@ describe('notify CLI — publishing the newest derived article', () => {
         summaryZh: '摘要 a2',
         at: '2026-03-01T00:00:00.000Z',
         sourceUrl: 'https://example.com/a2',
+      }),
+    });
+    expect(calls[1]?.payload).toMatchObject({
+      text: formatTelegramMessage({
+        articleId: 'a1',
+        titleZh: '標題 a1',
+        summaryZh: '摘要 a1',
+        at: '2026-02-01T00:00:00.000Z',
+        sourceUrl: 'https://example.com/a1',
       }),
     });
   });
@@ -241,6 +288,7 @@ describe('notify CLI — failures exit non-zero with a reason', () => {
     expect(JSON.parse(result.stderr[0] ?? '')).toEqual({
       status: 'failed',
       reason: 'api_rejected',
+      articleId: 'a1',
       error: 'Telegram refused the message: chat not found',
     });
   });
@@ -323,7 +371,7 @@ describe('notify CLI — delivery deduplication', () => {
     ]);
   });
 
-  it('skips an article it already published', async () => {
+  it('never fetches an article it already published', async () => {
     const path = seeded();
     const { calls, transport } = fakeTransport();
 
@@ -332,19 +380,17 @@ describe('notify CLI — delivery deduplication', () => {
 
     expect(JSON.parse(first.stdout[0] ?? '')).toMatchObject({ status: 'sent' });
     expect(second.code).toBe(EXIT_SUCCESS);
-    expect(JSON.parse(second.stdout[0] ?? '')).toEqual({
-      status: 'skipped',
-      articleId: 'a1',
-      messageId: 777,
-    });
+    // The anti-join excludes it, so the queue is empty rather than a skip: the run
+    // never even reads a row it has already announced.
+    expect(JSON.parse(second.stdout[0] ?? '')).toEqual({ status: 'no-article' });
     expect(second.stderr).toEqual([]);
     expect(summaryOf(first)).toEqual({
       summary: { sent: 1, skipped: 0, failed: 0 },
       results: [{ articleId: 'a1', outcome: 'sent' }],
     });
     expect(summaryOf(second)).toEqual({
-      summary: { sent: 0, skipped: 1, failed: 0 },
-      results: [{ articleId: 'a1', outcome: 'skipped' }],
+      summary: { sent: 0, skipped: 0, failed: 0 },
+      results: [],
     });
     // One send in total: the second run decided before touching the transport.
     expect(calls).toHaveLength(1);
@@ -562,7 +608,7 @@ describe('notify CLI — the end-of-run summary', () => {
     });
   });
 
-  it('counts a repeat as one skipped and no send', async () => {
+  it('writes a zero summary when every article was already published', async () => {
     const path = seededPath();
     const { transport } = fakeTransport();
     await run({ transport, openDatabase: () => openDatabase({ path }) });
@@ -571,8 +617,8 @@ describe('notify CLI — the end-of-run summary', () => {
 
     expect(second.code).toBe(EXIT_SUCCESS);
     expect(summaryOf(second)).toEqual({
-      summary: { sent: 0, skipped: 1, failed: 0 },
-      results: [{ articleId: 'a1', outcome: 'skipped' }],
+      summary: { sent: 0, skipped: 0, failed: 0 },
+      results: [],
     });
   });
 
@@ -756,7 +802,7 @@ describe('notify CLI — publishing one category', () => {
     ]);
   });
 
-  it('still publishes the newest article of any category when none is named', async () => {
+  it('publishes the unpublished articles of every category when none is named', async () => {
     const database = openDatabase({ path: ':memory:' });
     seed(database, [
       { id: 'a1', order: 1 },
@@ -769,11 +815,14 @@ describe('notify CLI — publishing one category', () => {
     const result = await run({ transport, database });
 
     expect(result.code).toBe(EXIT_SUCCESS);
-    expect(JSON.parse(result.stdout[0] ?? '')).toMatchObject({ status: 'sent', articleId: 'a2' });
-    expect(calls).toHaveLength(1);
+    expect(result.stdout.slice(0, 2).map((line) => JSON.parse(line))).toEqual([
+      { status: 'sent', articleId: 'a2', messageId: 777 },
+      { status: 'sent', articleId: 'a1', messageId: 777 },
+    ]);
+    expect(calls).toHaveLength(2);
   });
 
-  it('skips an already-published article of that category instead of sending again', async () => {
+  it('moves on to the next unpublished article of that category', async () => {
     const path = temporaryDatabasePath();
     withDatabase(path, (database) => {
       seed(database, [
@@ -789,7 +838,10 @@ describe('notify CLI — publishing one category', () => {
       openDatabase: () => openDatabase({ path }),
       category: '財經',
     });
-    expect(JSON.parse(firstRun.stdout[0] ?? '')).toMatchObject({ articleId: 'a2' });
+    expect(firstRun.stdout.slice(0, 2).map((line) => JSON.parse(line))).toEqual([
+      { status: 'sent', articleId: 'a2', messageId: 777 },
+      { status: 'sent', articleId: 'a1', messageId: 777 },
+    ]);
 
     const second = fakeTransport();
     const secondRun = await run({
@@ -799,17 +851,9 @@ describe('notify CLI — publishing one category', () => {
     });
 
     expect(secondRun.code).toBe(EXIT_SUCCESS);
-    expect(JSON.parse(secondRun.stdout[0] ?? '')).toEqual({
-      status: 'skipped',
-      articleId: 'a2',
-      messageId: 777,
-    });
+    expect(JSON.parse(secondRun.stdout[0] ?? '')).toEqual({ status: 'no-article' });
     expect(second.calls).toEqual([]);
-    expect(summaryOf(secondRun)).toEqual({
-      summary: { sent: 0, skipped: 1, failed: 0 },
-      results: [{ articleId: 'a2', outcome: 'skipped' }],
-    });
-    expect(withDatabase(path, deliveries)).toHaveLength(1);
+    expect(withDatabase(path, deliveries)).toHaveLength(2);
   });
 
   it('reports no-article when the category has no derived record', async () => {
@@ -853,5 +897,125 @@ describe('notify CLI — publishing one category', () => {
     expect(result.code).toBe(EXIT_SUCCESS);
     expect(JSON.parse(result.stdout[0] ?? '')).toMatchObject({ status: 'sent', articleId: 'a1' });
     expect(calls).toHaveLength(1);
+  });
+});
+
+describe('notify CLI — the queue excludes what was already sent', () => {
+  it('publishes a fresh article even when the newest-updated row was already sent', async () => {
+    const database = openDatabase({ path: ':memory:' });
+    seed(database, [
+      { id: 'a1', order: 1 },
+      { id: 'a2', order: 2 },
+    ]);
+    // a1 was re-derived yesterday and announced; a2 is today's summary. Ordering by
+    // `updated_at` would put a1 first and the run would skip it and send nothing.
+    deriveAt(database, 'a1', {
+      createdAt: '2026-02-01T00:00:00.000Z',
+      updatedAt: '2026-08-01T00:00:00.000Z',
+    });
+    deriveAt(database, 'a2', {
+      createdAt: '2026-03-01T00:00:00.000Z',
+      updatedAt: '2026-03-01T00:00:00.000Z',
+    });
+    markSent(database, 'a1');
+    const { calls, transport } = fakeTransport();
+
+    const result = await run({ transport, database });
+
+    expect(result.code).toBe(EXIT_SUCCESS);
+    expect(result.stdout.slice(0, 1).map((line) => JSON.parse(line))).toEqual([
+      { status: 'sent', articleId: 'a2', messageId: 777 },
+    ]);
+    expect(calls).toHaveLength(1);
+    expect(summaryOf(result)).toEqual({
+      summary: { sent: 1, skipped: 0, failed: 0 },
+      results: [{ articleId: 'a2', outcome: 'sent' }],
+    });
+  });
+
+  it('orders by created_at, so a re-derived old article does not jump the queue', async () => {
+    const database = openDatabase({ path: ':memory:' });
+    seed(database, [
+      { id: 'a1', order: 1 },
+      { id: 'a2', order: 2 },
+    ]);
+    deriveAt(database, 'a1', {
+      createdAt: '2026-03-01T00:00:00.000Z',
+      updatedAt: '2026-03-01T00:00:00.000Z',
+    });
+    deriveAt(database, 'a2', {
+      createdAt: '2026-02-01T00:00:00.000Z',
+      updatedAt: '2026-06-01T00:00:00.000Z',
+    });
+    const { transport } = fakeTransport();
+
+    const result = await run({ transport, database });
+
+    expect(result.stdout.slice(0, 2).map((line) => JSON.parse(line))).toEqual([
+      { status: 'sent', articleId: 'a1', messageId: 777 },
+      { status: 'sent', articleId: 'a2', messageId: 777 },
+    ]);
+  });
+
+  it('caps one run at the three newest unpublished articles', async () => {
+    const database = openDatabase({ path: ':memory:' });
+    seed(database, [
+      { id: 'a1', order: 1 },
+      { id: 'a2', order: 2 },
+      { id: 'a3', order: 3 },
+      { id: 'a4', order: 4 },
+      { id: 'a5', order: 5 },
+    ]);
+    for (const [index, id] of ['a1', 'a2', 'a3', 'a4', 'a5'].entries()) {
+      derive(database, id, `2026-0${index + 1}-01T00:00:00.000Z`);
+    }
+    const { calls, transport } = fakeTransport();
+
+    const result = await run({ transport, database });
+
+    expect(calls).toHaveLength(NOTIFICATION_BATCH_LIMIT);
+    expect(
+      result.stdout.slice(0, NOTIFICATION_BATCH_LIMIT).map((line) => JSON.parse(line)),
+    ).toEqual([
+      { status: 'sent', articleId: 'a5', messageId: 777 },
+      { status: 'sent', articleId: 'a4', messageId: 777 },
+      { status: 'sent', articleId: 'a3', messageId: 777 },
+    ]);
+    expect(summaryOf(result)).toEqual({
+      summary: { sent: 3, skipped: 0, failed: 0 },
+      results: [
+        { articleId: 'a5', outcome: 'sent' },
+        { articleId: 'a4', outcome: 'sent' },
+        { articleId: 'a3', outcome: 'sent' },
+      ],
+    });
+  });
+
+  it('drains the rest of the queue on the next run', async () => {
+    const path = temporaryDatabasePath();
+    withDatabase(path, (database) => {
+      seed(database, [
+        { id: 'a1', order: 1 },
+        { id: 'a2', order: 2 },
+        { id: 'a3', order: 3 },
+        { id: 'a4', order: 4 },
+      ]);
+      for (const [index, id] of ['a1', 'a2', 'a3', 'a4'].entries()) {
+        derive(database, id, `2026-0${index + 1}-01T00:00:00.000Z`);
+      }
+    });
+
+    await run({ transport: fakeTransport().transport, openDatabase: () => openDatabase({ path }) });
+    const second = fakeTransport();
+    const result = await run({
+      transport: second.transport,
+      openDatabase: () => openDatabase({ path }),
+    });
+
+    expect(result.stdout.slice(0, 1).map((line) => JSON.parse(line))).toEqual([
+      { status: 'sent', articleId: 'a1', messageId: 777 },
+    ]);
+    expect(second.calls).toHaveLength(1);
+    expect(withDatabase(path, deliveries)).toHaveLength(4);
   });
 });

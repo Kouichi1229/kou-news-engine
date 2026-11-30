@@ -1,8 +1,8 @@
 import { logger as defaultLogger } from '../core/logger.js';
 import { openDatabase, type SqliteDatabase } from '../core/persistence/sqlite.js';
 import type { DerivationCategory } from '../modules/derivation/derivation.service.js';
-import { SqliteArticleDerivedRepository } from '../modules/derivation/repository/sqlite-article-derived.repository.js';
-import type { TelegramArticleInput } from '../modules/notification/telegram.formatter.js';
+import type { NotificationCandidate } from '../modules/notification/repository/sqlite-notification-candidate.repository.js';
+import { SqliteNotificationCandidateRepository } from '../modules/notification/repository/sqlite-notification-candidate.repository.js';
 import { SqliteNotificationDeliveryRepository } from '../modules/notification/repository/sqlite-notification-delivery.repository.js';
 import {
   createTelegramProvider,
@@ -13,61 +13,32 @@ import {
 import { EXIT_FAILURE, EXIT_SUCCESS } from './exit-codes.js';
 
 /**
- * How many of the newest records are considered before giving up.
+ * How many articles one run may publish.
  *
- * The chosen record also has to still have its `articles` row, because the message
- * links to the stored original. Retention removes both together, so the first
- * candidate is normally the answer and the ceiling only bounds the search if that
- * ever stops being true.
+ * A run is a digest, not a firehose: the queue is drained newest-first, so the cap
+ * bounds a catch-up run to the three freshest summaries and leaves the rest for the
+ * next tick. It is a ceiling, not a target — a run with one unpublished article
+ * sends one message.
  */
-const NOTIFICATION_CANDIDATE_LIMIT = 50;
-
-/** The stored original link, or `undefined` when the article row is gone. */
-function findArticleUrl(database: SqliteDatabase, articleId: string): string | undefined {
-  const row = database.query((connection) =>
-    connection.get('SELECT url FROM articles WHERE id = ?', [articleId]),
-  ) as { url: string } | undefined;
-  return row?.url;
-}
+export const NOTIFICATION_BATCH_LIMIT = 3;
 
 /**
- * The one row this CLI publishes: the most recently updated derived article that
- * still has its source row, optionally of one category.
+ * The rows this CLI publishes: unpublished derivations, newest summary first.
  *
- * The category filter is the repository's own predicate — the same `category = ?`
- * that serves `GET /api/articles/derived?category=` — rather than a second copy of
- * the SQL kept in step here. The link comes from `articles.url`, the stored
- * original, because `article_derived` holds no URL and nothing here may synthesize
- * one; a derivation whose article row was purged is skipped, since publishing it
- * would need a link that no longer exists.
- *
- * A record derived before categories existed has a null category, so a filtered run
- * never selects it. An unfiltered run still can, which is the behaviour it had
- * before the filter existed.
+ * Selection is one SQL statement — anti-join on the delivery ledger, join on
+ * `articles` for the link, `ORDER BY created_at DESC` — rather than a page of
+ * candidates walked in TypeScript. A published article is never fetched, so a run
+ * cannot end in `skipped` merely because the newest row was announced yesterday;
+ * it publishes the newest rows that were never announced at all.
  */
-async function findLatestDerivedArticle(
+async function findUnsentArticles(
   database: SqliteDatabase,
   category: DerivationCategory | undefined,
-): Promise<TelegramArticleInput | undefined> {
-  const drafts = await new SqliteArticleDerivedRepository(database).listRecent(
-    NOTIFICATION_CANDIDATE_LIMIT,
+): Promise<readonly NotificationCandidate[]> {
+  return new SqliteNotificationCandidateRepository(database).listUnsent(
+    NOTIFICATION_BATCH_LIMIT,
     category,
   );
-
-  for (const draft of drafts) {
-    const sourceUrl = findArticleUrl(database, draft.articleId);
-    if (sourceUrl !== undefined) {
-      return {
-        articleId: draft.articleId,
-        titleZh: draft.titleZh,
-        summaryZh: draft.summaryZh,
-        at: draft.at,
-        sourceUrl,
-      };
-    }
-  }
-
-  return undefined;
 }
 
 export interface NotificationCliDependencies {
@@ -121,13 +92,18 @@ export function summarizeNotificationRun(
 }
 
 /**
- * Publishes the newest derived article, one message, one outcome.
+ * Publishes the newest unpublished derivations, one message each, up to the cap.
  *
- * No batch is walked and nothing is scheduled: this process handles at most one
- * article and exits. Delivery is deduplicated by `notification_delivery`, written
- * only after Telegram confirms the send — so a run over an already-announced
- * article reports `skipped` instead of sending it again, and a run whose send
- * failed leaves no row behind and retries next time.
+ * Selection is a single anti-join against `notification_delivery`
+ * (`listUnsent`), ordered by `article_derived.created_at DESC`, capped at
+ * `NOTIFICATION_BATCH_LIMIT`. A published article is therefore never fetched, and a
+ * run cannot stall on the newest row merely because it went out yesterday: it
+ * publishes the three freshest summaries nobody has seen yet.
+ *
+ * Delivery is recorded only after Telegram confirms a send, so a failed send leaves
+ * no row behind and the next run picks the article up again. The per-article
+ * `findSuccessful` check remains as a guard for two overlapping runs that read the
+ * same candidate; it reports `skipped` and moves on rather than failing the run.
  *
  * ## Two failures that look alike and are not
  *
@@ -142,23 +118,25 @@ export function summarizeNotificationRun(
  *   success: the next run will announce the article again, which is the duplicate
  *   this ledger exists to prevent, and pretending otherwise would hide it.
  *
- * An empty database is a success, matching the other one-shot CLIs: there is
- * nothing to publish is the steady state, not a failure. Every other outcome —
- * unreadable database, missing credential, Telegram refusal — exits `1` with the
- * reason in the document, so a supervisor never has to parse prose.
+ * A refused article does not stop the batch: the remaining candidates are still
+ * attempted, because each is independent and the refused one stays queued.
+ *
+ * An empty queue is a success, matching the other one-shot CLIs: nothing to publish
+ * is the steady state, not a failure. An unreadable database or a missing credential
+ * exits `1` with the reason in the document, so a supervisor never has to parse
+ * prose; so does a run in which any article failed.
  *
  * ## The summary line
  *
  * The last line on stdout is always a summary of the run, whatever the outcome:
  *
- *   {"summary":{"sent":0,"skipped":1,"failed":0},"results":[{"articleId":"a1","outcome":"skipped"}]}
+ *   {"summary":{"sent":2,"skipped":0,"failed":1},"results":[...]}
  *
  * It exists so a scheduler can count runs without parsing the outcome documents,
  * which differ in shape per outcome. `results` carries the article id and, for a
  * failure, the reason — the two facts an operator needs to find the article again.
  * The summary is written to stdout even when the outcome document went to stderr,
- * because the summary is a statistic, not a failure. Counts are 0 or 1 today: one
- * invocation handles one article, and that is deliberately not changing.
+ * because the summary is a statistic, not a failure.
  */
 export async function runNotificationCli(
   dependencies: NotificationCliDependencies = {},
@@ -176,82 +154,119 @@ export async function runNotificationCli(
 
   try {
     database = open();
-    const article = await findLatestDerivedArticle(database, dependencies.category);
+    const candidates = await findUnsentArticles(database, dependencies.category);
 
-    if (article === undefined) {
+    if (candidates.length === 0) {
       writeStdout(JSON.stringify({ status: 'no-article' }));
-      log.info('Notification run found no derived article to publish');
+      log.info('Notification run found no unpublished derived article to publish');
       return EXIT_SUCCESS;
     }
 
-    articleId = article.articleId;
+    articleId = candidates[0]?.articleId;
     const deliveries = new SqliteNotificationDeliveryRepository(database);
-    const alreadySent = await deliveries.findSuccessful(article.articleId);
 
-    if (alreadySent !== undefined) {
-      writeStdout(
-        JSON.stringify({
-          status: 'skipped',
-          articleId: article.articleId,
-          messageId: alreadySent.messageId,
-        }),
-      );
-      log.info('Notification run skipped an already-published article', {
-        articleId: article.articleId,
-        messageId: alreadySent.messageId,
-      });
-      results.push({ articleId: article.articleId, outcome: 'skipped' });
-      return EXIT_SUCCESS;
-    }
-
+    // Checked once per run, before the first send: a missing token is a run-level
+    // fault and must not be reported once per candidate.
     const provider = createTelegramProvider(
       { botToken: dependencies.botToken, chatId: dependencies.chatId },
       dependencies.transport,
     );
-    const { messageId } = await provider.send(article);
 
-    // Written after the send, never before: a row is the record of a message
-    // Telegram accepted, so a failed send cannot leave one behind.
-    try {
-      await deliveries.recordSent({
-        articleId: article.articleId,
-        messageId,
-        createdAt: new Date().toISOString(),
-      });
-    } catch (error) {
-      // The message is already in the chat. Reporting this as a failed send would
-      // invite a retry that duplicates it, and reporting it as `sent` would claim
-      // a record that does not exist. The message id is the only useful fact.
-      const message = error instanceof Error ? error.message : String(error);
-      writeStderr(
-        JSON.stringify({
-          status: 'failed',
-          reason: 'delivery-not-recorded',
-          articleId: article.articleId,
+    let failed = false;
+
+    for (const candidate of candidates) {
+      articleId = candidate.articleId;
+
+      // The query already excludes published articles. Two overlapping runs can
+      // still read the same row, so the ledger has the final word on who sends it.
+      const alreadySent = await deliveries.findSuccessful(candidate.articleId);
+      if (alreadySent !== undefined) {
+        writeStdout(
+          JSON.stringify({
+            status: 'skipped',
+            articleId: candidate.articleId,
+            messageId: alreadySent.messageId,
+          }),
+        );
+        log.info('Notification run skipped an article another run had just published', {
+          articleId: candidate.articleId,
+          messageId: alreadySent.messageId,
+        });
+        results.push({ articleId: candidate.articleId, outcome: 'skipped' });
+        continue;
+      }
+
+      let messageId: number;
+      try {
+        ({ messageId } = await provider.send(candidate));
+      } catch (error) {
+        // One article Telegram refuses must not starve the rest of the queue: the
+        // row stays unpublished, so the next run retries it.
+        const reason = error instanceof TelegramSendError ? error.reason : 'unexpected-error';
+        const message = error instanceof Error ? error.message : String(error);
+        writeStderr(
+          JSON.stringify({
+            status: 'failed',
+            reason,
+            articleId: candidate.articleId,
+            error: message,
+          }),
+        );
+        log.error('Notification run failed to publish an article', {
+          articleId: candidate.articleId,
+          reason,
+          error: message,
+        });
+        results.push({ articleId: candidate.articleId, outcome: 'failed', reason });
+        failed = true;
+        continue;
+      }
+
+      // Written after the send, never before: a row is the record of a message
+      // Telegram accepted, so a failed send cannot leave one behind.
+      try {
+        await deliveries.recordSent({
+          articleId: candidate.articleId,
+          messageId,
+          createdAt: new Date().toISOString(),
+        });
+      } catch (error) {
+        // The message is already in the chat. Reporting this as a failed send would
+        // invite a retry that duplicates it, and reporting it as `sent` would claim
+        // a record that does not exist. The message id is the only useful fact.
+        const message = error instanceof Error ? error.message : String(error);
+        writeStderr(
+          JSON.stringify({
+            status: 'failed',
+            reason: 'delivery-not-recorded',
+            articleId: candidate.articleId,
+            messageId,
+            error: message,
+          }),
+        );
+        log.error('Notification was sent but its delivery record could not be written', {
+          articleId: candidate.articleId,
           messageId,
           error: message,
-        }),
-      );
-      log.error('Notification was sent but its delivery record could not be written', {
-        articleId: article.articleId,
+        });
+        results.push({
+          articleId: candidate.articleId,
+          outcome: 'failed',
+          reason: 'delivery-not-recorded',
+        });
+        failed = true;
+        continue;
+      }
+
+      writeStdout(JSON.stringify({ status: 'sent', articleId: candidate.articleId, messageId }));
+      log.info('Notification run published one article', {
+        articleId: candidate.articleId,
         messageId,
-        error: message,
       });
-      results.push({
-        articleId: article.articleId,
-        outcome: 'failed',
-        reason: 'delivery-not-recorded',
-      });
-      return EXIT_FAILURE;
+      results.push({ articleId: candidate.articleId, outcome: 'sent' });
     }
 
-    writeStdout(JSON.stringify({ status: 'sent', articleId: article.articleId, messageId }));
-    log.info('Notification run published one article', {
-      articleId: article.articleId,
-      messageId,
-    });
-    results.push({ articleId: article.articleId, outcome: 'sent' });
-    return EXIT_SUCCESS;
+    return failed ? EXIT_FAILURE : EXIT_SUCCESS;
   } catch (error) {
     const reason = error instanceof TelegramSendError ? error.reason : 'unexpected-error';
     const message = error instanceof Error ? error.message : String(error);
