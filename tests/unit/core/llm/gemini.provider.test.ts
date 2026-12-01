@@ -62,11 +62,35 @@ function config(overrides: Partial<GeminiProviderConfig> = {}): GeminiProviderCo
   return { provider: 'gemini', model: 'default', timeoutMs: 30000, ...overrides };
 }
 
+/**
+ * A provider whose retry waits are recorded instead of slept.
+ *
+ * Every case that can produce a 503 must pass one of these: the real delay is five
+ * seconds, and a test that waits it would be slower than the run it guards.
+ */
 function provider(
   transport: GeminiTransport,
   overrides: Partial<GeminiProviderConfig> = {},
+  deps: { readonly sleep?: (ms: number) => Promise<void> } = {},
 ): GeminiProvider {
-  return new GeminiProvider(config(overrides), { transport });
+  return new GeminiProvider(config(overrides), {
+    transport,
+    sleep: deps.sleep ?? (async () => undefined),
+  });
+}
+
+/** Records each wait so the retry budget can be asserted, not timed. */
+function recordingSleep(): {
+  readonly waits: number[];
+  readonly sleep: (ms: number) => Promise<void>;
+} {
+  const waits: number[] = [];
+  return {
+    waits,
+    sleep: async (ms: number): Promise<void> => {
+      waits.push(ms);
+    },
+  };
 }
 
 function request(overrides: Partial<LlmRequest> = {}): LlmRequest {
@@ -120,15 +144,15 @@ describe('M4.2 assertion 2 — complete() issues exactly one request', () => {
     const transport = recordingTransport();
     await provider(transport).complete(request());
     expect(transport.calls[0]?.url).toBe(
-      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent',
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
     );
   });
 
   it('names the alias’s own model in the path', async () => {
     for (const [model, vendorId] of [
-      ['default', 'gemini-3.8-flash'],
-      ['fast', 'gemini-3.5-flash-lite'],
-      ['high-quality', 'gemini-4-argon'],
+      ['default', 'gemini-3.5-flash-lite'],
+      ['fast', 'gemini-2.5-flash-lite'],
+      ['high-quality', 'gemini-3.8-flash'],
     ] as const) {
       const transport = recordingTransport();
       await provider(transport, { model }).complete(request());
@@ -231,19 +255,19 @@ describe('M4.2 assertion 6 — model alias mapping', () => {
   it('maps default to the current vendor id', async () => {
     const transport = recordingTransport();
     await provider(transport, { model: 'default' }).complete(request());
-    expect(transport.calls[0]?.url).toContain('/models/gemini-3.8-flash:');
+    expect(transport.calls[0]?.url).toContain('/models/gemini-3.5-flash-lite:');
   });
 
   it('maps fast to the current vendor id', async () => {
     const transport = recordingTransport();
     await provider(transport, { model: 'fast' }).complete(request());
-    expect(transport.calls[0]?.url).toContain('/models/gemini-3.5-flash-lite:');
+    expect(transport.calls[0]?.url).toContain('/models/gemini-2.5-flash-lite:');
   });
 
   it('maps high-quality to the current vendor id', async () => {
     const transport = recordingTransport();
     await provider(transport, { model: 'high-quality' }).complete(request());
-    expect(transport.calls[0]?.url).toContain('/models/gemini-4-argon:');
+    expect(transport.calls[0]?.url).toContain('/models/gemini-3.8-flash:');
   });
 
   it('never transmits the logical alias itself', async () => {
@@ -261,7 +285,7 @@ describe('M4.2 assertion 6 — model alias mapping', () => {
 
   it('exposes the mapped vendor id on its model ref', () => {
     const instance = provider(recordingTransport(), { model: 'fast' });
-    expect(instance.model).toEqual({ name: 'fast', vendorModelId: 'gemini-3.5-flash-lite' });
+    expect(instance.model).toEqual({ name: 'fast', vendorModelId: 'gemini-2.5-flash-lite' });
   });
 });
 
@@ -792,5 +816,179 @@ describe('M4.2 — provider identity', () => {
     const transport = recordingTransport();
     const response = await provider(transport).complete(request());
     expect(response.durationMs).toBeGreaterThanOrEqual(0);
+  });
+});
+
+describe('M4.2 — a 503 is retried, then the fallback model is tried', () => {
+  const unavailable = (): { status: number; body: string } => ({
+    status: 503,
+    body: JSON.stringify({
+      error: { code: 503, status: 'UNAVAILABLE', message: 'The model is overloaded.' },
+    }),
+  });
+
+  /** Answers with the given sequence, repeating the last entry once it runs out. */
+  function scripted(responses: readonly { status: number; body: string }[]): RecordingTransport {
+    let index = 0;
+    return recordingTransport(() => {
+      const response = responses[Math.min(index, responses.length - 1)];
+      index += 1;
+      return response ?? ok(completedInteraction('ok'));
+    });
+  }
+
+  it('waits five seconds and retries, up to two re-sends, then succeeds', async () => {
+    const transport = scripted([unavailable(), unavailable(), ok(completedInteraction('done'))]);
+    const sleep = recordingSleep();
+
+    const response = await provider(transport, {}, { sleep: sleep.sleep }).complete(request());
+
+    expect(response.text).toBe('done');
+    expect(response.model).toBe('default');
+    expect(transport.calls).toHaveLength(3);
+    expect(sleep.waits).toEqual([5000, 5000]);
+    expect(transport.calls.map((call) => call.url)).toEqual([
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
+    ]);
+  });
+
+  it('switches to the fallback model once the retries are spent', async () => {
+    const transport = scripted([
+      unavailable(),
+      unavailable(),
+      unavailable(),
+      ok(completedInteraction('from the fallback')),
+    ]);
+    const sleep = recordingSleep();
+
+    const response = await provider(transport, {}, { sleep: sleep.sleep }).complete(request());
+
+    expect(response.text).toBe('from the fallback');
+    // The answer names the model that produced it, not the configured alias.
+    expect(response.model).toBe('fast');
+    expect(transport.calls).toHaveLength(4);
+    expect(transport.calls[3]?.url).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent',
+    );
+    // Three attempts on the primary means two waits; the fallback adds none.
+    expect(sleep.waits).toEqual([5000, 5000]);
+  });
+
+  it('falls back to the default model when the fast model is the primary', async () => {
+    const transport = scripted([
+      unavailable(),
+      unavailable(),
+      unavailable(),
+      ok(completedInteraction('from the default')),
+    ]);
+    const sleep = recordingSleep();
+
+    const response = await provider(transport, { model: 'fast' }, { sleep: sleep.sleep }).complete(
+      request(),
+    );
+
+    expect(response.model).toBe('default');
+    expect(transport.calls[3]?.url).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
+    );
+  });
+
+  it('rejects with the fallback failure when both models stay unavailable', async () => {
+    const transport = scripted([unavailable()]);
+    const sleep = recordingSleep();
+
+    const error = await provider(transport, {}, { sleep: sleep.sleep })
+      .complete(request())
+      .then(() => undefined)
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(LlmError);
+    expect((error as LlmError).kind).toBe('unavailable');
+    expect((error as LlmError).statusCode).toBe(503);
+    expect(transport.calls).toHaveLength(4);
+    expect(sleep.waits).toEqual([5000, 5000]);
+  });
+
+  it('retries a dropped connection, which the transport also reports as unavailable', async () => {
+    let attempts = 0;
+    const transport: GeminiTransport = {
+      async send() {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new LlmError('unavailable', 'Gemini request failed', { providerId: 'gemini' });
+        }
+        return ok(completedInteraction('after the reset'));
+      },
+    };
+    const sleep = recordingSleep();
+
+    const response = await provider(transport, {}, { sleep: sleep.sleep }).complete(request());
+
+    expect(response.text).toBe('after the reset');
+    expect(attempts).toBe(2);
+    expect(sleep.waits).toEqual([5000]);
+  });
+
+  it('does not wait when the first attempt succeeds', async () => {
+    const transport = recordingTransport();
+    const sleep = recordingSleep();
+
+    await provider(transport, {}, { sleep: sleep.sleep }).complete(request());
+
+    expect(sleep.waits).toEqual([]);
+    expect(transport.calls).toHaveLength(1);
+  });
+});
+
+describe('M4.2 — failures that must never be retried', () => {
+  it('sends a 429 exactly once: the quota is gone, so a retry only wastes the run', async () => {
+    const transport = recordingTransport(() => ({
+      status: 429,
+      body: JSON.stringify({
+        error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'Quota exceeded.' },
+      }),
+    }));
+    const sleep = recordingSleep();
+
+    await expect(
+      provider(transport, {}, { sleep: sleep.sleep }).complete(request()),
+    ).rejects.toMatchObject({ kind: 'rate_limit' });
+
+    expect(transport.calls).toHaveLength(1);
+    expect(sleep.waits).toEqual([]);
+  });
+
+  it('sends a rejected request exactly once', async () => {
+    const transport = recordingTransport(() => ({
+      status: 400,
+      body: JSON.stringify({
+        error: { code: 400, status: 'INVALID_ARGUMENT', message: 'Bad request.' },
+      }),
+    }));
+    const sleep = recordingSleep();
+
+    await expect(
+      provider(transport, {}, { sleep: sleep.sleep }).complete(request()),
+    ).rejects.toMatchObject({ kind: 'invalid_request' });
+
+    expect(transport.calls).toHaveLength(1);
+    expect(sleep.waits).toEqual([]);
+  });
+
+  it('does not re-send after its own deadline expires', async () => {
+    const transport: GeminiTransport = {
+      async send() {
+        throw new LlmTimeoutError('Gemini request timed out', { providerId: 'gemini' });
+      },
+    };
+    const sleep = recordingSleep();
+
+    await expect(
+      provider(transport, {}, { sleep: sleep.sleep }).complete(request()),
+    ).rejects.toBeInstanceOf(LlmTimeoutError);
+
+    expect(sleep.waits).toEqual([]);
   });
 });

@@ -292,7 +292,7 @@ describe('T-09 a missing credential rejects before the transport is resolved', (
     // Genuine adapter execution, corroborated through public behaviour.
     expect(provider.id).toBe('gemini');
     expect(provider.model.name).toBe('default');
-    expect(provider.model.vendorModelId).toBe('gemini-3.8-flash');
+    expect(provider.model.vendorModelId).toBe('gemini-3.5-flash-lite');
 
     const response = await provider.complete({ prompt: 'hello', maxOutputTokens: 128 });
     expect(response.text).toBe('credential isolation probe');
@@ -404,7 +404,7 @@ describe('T-09 a missing credential rejects before the transport is resolved', (
     expect(provider).not.toBeInstanceOf(FakeProvider);
     expect(provider.id).toBe('gemini');
     expect(provider.model.name).toBe('default');
-    expect(provider.model.vendorModelId).toBe('gemini-3.8-flash');
+    expect(provider.model.vendorModelId).toBe('gemini-3.5-flash-lite');
 
     // The decisive check: real text from the double, not the factory's placeholder.
     const response = await provider.complete({ prompt: 'hello', maxOutputTokens: 64 });

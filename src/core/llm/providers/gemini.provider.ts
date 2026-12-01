@@ -48,7 +48,25 @@ export type GeminiProviderConfig = Omit<LlmProviderConfig, 'apiKey'>;
 /** The one dependency this adapter has, and it is required (Section 9.5.4). */
 export interface GeminiProviderDeps {
   readonly transport: GeminiTransport;
+  /**
+   * Waits between transient-failure attempts. Defaults to `setTimeout`.
+   *
+   * Injected so tests exercise the retry budget without spending it in real time,
+   * and so the adapter keeps no scheduler of its own.
+   */
+  readonly sleep?: (ms: number) => Promise<void>;
 }
+
+/**
+ * How long to wait before re-sending after a transient failure.
+ *
+ * Five seconds is enough for a 503 spike to clear at the vendor and short enough
+ * that a derivation of a handful of articles still fits inside the run.
+ */
+export const TRANSIENT_RETRY_DELAY_MS = 5000;
+
+/** Re-sends after the first attempt. Three attempts in total, then the fallback. */
+export const TRANSIENT_MAX_RETRIES = 2;
 
 /**
  * Ratified logical-name → vendor-id table (O-1, Section 11.1.1).
@@ -230,12 +248,40 @@ function truncatedFromFinishReason(reason: unknown): boolean | null {
   return null;
 }
 
+/**
+ * Whether a failure is worth another attempt.
+ *
+ * `unavailable` is the kind for HTTP 5xx and for a connection that dropped, which
+ * is exactly the transient class. `rate_limit` is deliberately excluded: a 429 is
+ * the vendor saying the quota is spent, and retrying it only wastes the run.
+ */
+function isTransient(error: unknown): boolean {
+  return error instanceof LlmError && error.kind === 'unavailable';
+}
+
+/**
+ * The sibling model to try when the configured one stays unavailable.
+ *
+ * The `fast` alias is the cheap fallback for the two larger models, and `default`
+ * is the fallback when the cheap one is the primary — always a different model, so
+ * the retry is not a repeat of the same saturated capacity.
+ */
+function fallbackModelRef(primary: LlmModelRef): LlmModelRef {
+  const name = primary.name === 'fast' ? 'default' : 'fast';
+  const vendorModelId = MODEL_IDS[name];
+  if (vendorModelId === undefined) {
+    return primary;
+  }
+  return { name, vendorModelId };
+}
+
 export class GeminiProvider implements LlmProvider {
   readonly id = 'gemini';
   readonly model: LlmModelRef;
 
   private readonly config: GeminiProviderConfig;
   private readonly transport: GeminiTransport;
+  private readonly sleep: (ms: number) => Promise<void>;
 
   constructor(config: GeminiProviderConfig, deps: GeminiProviderDeps) {
     // An unknown alias fails here, before any socket could open (Section 11.1.1).
@@ -249,20 +295,67 @@ export class GeminiProvider implements LlmProvider {
 
     this.config = config;
     this.transport = deps.transport;
+    this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.model = { name: config.model, vendorModelId };
   }
 
+  /**
+   * One answer, with a bounded retry for transient failures and one fallback model.
+   *
+   * A 503 (`unavailable`) or a dropped connection is retried twice, five seconds
+   * apart, on the same model; if it still fails, the sibling model gets one attempt
+   * — a peak on one model is often not a peak on the other. Everything else is
+   * final on the first attempt: a 429 means the quota is gone, so retrying only
+   * burns the rest of the run's budget, and an invalid request or a rejected key
+   * cannot succeed by being repeated.
+   *
+   * The response names the model that actually answered, so a fallback is visible
+   * to the caller rather than silently attributed to the configured alias.
+   *
+   * Retry orchestration lives here rather than in each caller, which the provider
+   * design otherwise avoids. It is safe for this adapter because `complete()` is a
+   * single stateless request: there is no committed side effect a re-send could
+   * duplicate, and keeping it here covers every caller (extraction hook,
+   * regeneration CLI) without a second copy of the policy.
+   */
   async complete(request: LlmRequest): Promise<LlmResponse> {
     const startedAt = Date.now();
 
-    const { status, body } = await this.transport.send(
-      generateContentUrl(this.model.vendorModelId),
-      {
-        body: JSON.stringify(buildRequestBody(request)),
-        headers: { 'content-type': 'application/json' },
-        signal: buildSignal(request, this.config),
-      },
-    );
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= TRANSIENT_MAX_RETRIES; attempt += 1) {
+      if (attempt > 0) {
+        await this.sleep(TRANSIENT_RETRY_DELAY_MS);
+      }
+      try {
+        return await this.callOnce(request, this.model, startedAt);
+      } catch (error) {
+        if (!isTransient(error)) {
+          throw error;
+        }
+        lastError = error;
+      }
+    }
+
+    const fallback = fallbackModelRef(this.model);
+    try {
+      return await this.callOnce(request, fallback, startedAt);
+    } catch (error) {
+      // The fallback's failure is the latest fact; the primary's is not more true.
+      throw error ?? lastError;
+    }
+  }
+
+  /** One request to one model. Classification only; no retry lives here. */
+  private async callOnce(
+    request: LlmRequest,
+    model: LlmModelRef,
+    startedAt: number,
+  ): Promise<LlmResponse> {
+    const { status, body } = await this.transport.send(generateContentUrl(model.vendorModelId), {
+      body: JSON.stringify(buildRequestBody(request)),
+      headers: { 'content-type': 'application/json' },
+      signal: buildSignal(request, this.config),
+    });
 
     if (status < 200 || status >= 300) {
       throw classifyHttpFailure(status, body);
@@ -328,7 +421,7 @@ export class GeminiProvider implements LlmProvider {
 
     return {
       text,
-      model: this.model.name,
+      model: model.name,
       usage,
       truncated: truncatedFromFinishReason(finishReason),
       durationMs: Date.now() - startedAt,
